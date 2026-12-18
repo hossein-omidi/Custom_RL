@@ -499,6 +499,8 @@ def _parse_args() -> argparse.Namespace:
         help="Subprocess start method. 'spawn' is the safest cross-platform default.",
     )
 
+    parser.add_argument("--env-kwargs-json", default=None,
+                        help="Validated JSON map of physical plant/reward/noise kwargs from experiment YAML.")
     parser.add_argument("--dt", type=float, default=DEFAULT_DT, help="RK4 integration substep [s].")
     parser.add_argument("--n-substeps", type=int, default=DEFAULT_N_SUBSTEPS,
                         help="RK4 substeps per 1 ms environment/safety step.")
@@ -566,10 +568,12 @@ def _resolve_mode_defaults(args: argparse.Namespace) -> None:
 
     if args.controller_hold_env_steps <= 0:
         raise ValueError("--controller-hold-env-steps must be positive.")
+    # Gamma/GAE constants describe 1 ms of physical time, not one env step.
+    physical_exponent = args.dt * args.n_substeps * args.controller_hold_env_steps / 1.0e-3
     if args.gamma is None:
-        args.gamma = PPO_GAMMA_PER_ENV_STEP ** args.controller_hold_env_steps
+        args.gamma = PPO_GAMMA_PER_ENV_STEP ** physical_exponent
     if args.gae_lambda is None:
-        args.gae_lambda = PPO_GAE_LAMBDA_PER_ENV_STEP ** args.controller_hold_env_steps
+        args.gae_lambda = PPO_GAE_LAMBDA_PER_ENV_STEP ** physical_exponent
 
     if args.env_id == ENV_ID_FINISHING:
         if args.ap_max is None:
@@ -660,12 +664,31 @@ def _build_env_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     )
     if args.reward in {"productive", "dense"}:
         kwargs.update(REWARD_KWARGS)
+    if args.env_kwargs_json is not None:
+        extra = json.loads(args.env_kwargs_json)
+        if not isinstance(extra, dict):
+            raise ValueError("--env-kwargs-json must decode to an object")
+        forbidden = {"dt", "n_substeps", "max_episode_steps", "episode_step_limit",
+                     "reward_id", "randomize_y0", "dynamics_uncertainty_std"}
+        if set(extra) & forbidden:
+            raise ValueError(f"Environment JSON may not override trainer-controlled keys: {sorted(set(extra) & forbidden)}")
+        from experiment_contract import PLANT_KEYS, REWARD_KEYS
+        allowed = PLANT_KEYS | REWARD_KEYS | {"process_noise_std", "obs_noise_std"}
+        if set(extra) - allowed:
+            raise ValueError(f"Unknown environment JSON keys: {sorted(set(extra) - allowed)}")
+        kwargs.update(extra)
     if args.env_id == ENV_ID_FINISHING:
         kwargs["ap_max"] = float(args.ap_max)
         # REWARD_KWARGS above sets productivity_weight=420 for all dense/productive
         # runs; finishing must keep the registration-specific weight (40.0) so the
         # finishing objective is not silently changed to the roughing scale.
-        kwargs["productivity_weight"] = DEFAULT_FINISH_PRODUCTIVITY_WEIGHT
+        if args.env_kwargs_json is None or "productivity_weight" not in extra:
+            kwargs["productivity_weight"] = DEFAULT_FINISH_PRODUCTIVITY_WEIGHT
+    # Scale running per-step reward so terminal/running trade-off is invariant
+    # to changing the physical integration/observation environment timestep.
+    if "running_reward_scale" in kwargs:
+        kwargs["running_reward_scale"] = (float(kwargs["running_reward_scale"])
+                                          * (args.dt * args.n_substeps / 1.0e-3))
     return kwargs
 
 
@@ -783,7 +806,7 @@ def _plant_snapshot(plant: Any, env: gym.Env) -> dict[str, Any]:
 def _preflight(args: argparse.Namespace, env_kwargs: dict[str, Any]) -> tuple[dict[str, Any], list[float], float]:
     """Instantiate the real project environment and validate key assumptions."""
     register_envs()
-    probe = gym.make(args.env_id, **env_kwargs)
+    probe = gym_make_plate(args.env_id, **env_kwargs)
     try:
         if not isinstance(probe.action_space, gym.spaces.Box):
             raise TypeError(

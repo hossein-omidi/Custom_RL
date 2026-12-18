@@ -5,6 +5,7 @@
 #   python scripts/experiment.py run --config configs/roughing.yaml
 
 output_root: runs/ppo
+reward_id: productive   # string ID; reward below is a coefficient map
 run_name: null
 seeds: [0]
 
@@ -46,7 +47,7 @@ noise:
   randomize_y0: true
 
 # ---------------------------------------------------------------------------
-# Reward gains / weights (plate_rewards / train REWARD_KWARGS)
+# Reward gains / weights (propagated into trainer AND MPC)
 # Mode files may override productivity_weight etc.
 # ---------------------------------------------------------------------------
 reward:
@@ -109,3 +110,50 @@ evaluation:
   n_mc: 5
   prefer_final: false
   overwrite: true
+
+# V4 phase-domain NMPC/MHE settings. These are method-specific controls,
+# NOT a claim of matched actuator dynamics with the unconstrained PPO policy.
+# Do not remove safety constraints merely to satisfy a comparison report.
+mpc:
+  model:
+    n_modes: 3
+    n_delay: null
+    delay_tol: 1.0e-6
+    dtheta_frac: 0.25
+    sharp: 0.0
+    n_quad: 2
+    chip_eps: 0.002
+    coll_deg: 2
+    coll_ni: 1
+    omega_sampling_cap: true
+  controller:
+    mpc_horizon: 8
+    vibration_weight: 1.0
+    prod_weight: 8.0
+    terminal_weight: 1.0
+    omega_rate: 20000.0
+    ap_rate: 20.0
+    mhe_history_policy: estimated
+  estimator:
+    mhe_horizon: 8
+    meas_w: 0.02
+    meas_wd: 0.05
+    proc_v: 0.05
+    proc_dF: 0.01
+    arr_eta: 0.001
+    arr_v: 0.1
+    arr_qh: 0.001
+    arr_dF: 0.1
+  safety:
+    hard_w_margin: 0.80
+    limit_cutter_w: true
+    safety_guard: false
+    safety_guard_margin: 0.75
+    safety_guard_gain: 1.0
+    guard_release_margin: 0.75
+    minimum_cut_depth: 0.0
+  solver:
+    max_iter: 200
+    max_wall_time_s: 4.0
+    compile_nlp: false
+    progress_every: 100

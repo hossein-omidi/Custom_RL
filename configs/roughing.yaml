@@ -3,7 +3,7 @@
 extends: base.yaml
 
 env_id: CustomODEPlate-v0
-reward: productive
+reward_id: productive
 
 # Optional local overrides (uncomment / edit as needed):
 # plant:

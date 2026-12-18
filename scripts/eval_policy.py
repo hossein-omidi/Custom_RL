@@ -1009,6 +1009,13 @@ def main() -> int:
             for mc in range(args.n_mc):
                 run_seed = args.evaluation_seed + ep * args.n_mc + mc
                 obs, reset_info = env.reset(seed=run_seed, options=reset_options)
+                # OFFLINE pairing only: read the physical initial modal state
+                # after reset. The policy still receives only its observation.
+                reset_info = dict(reset_info)
+                x_initial = np.asarray(env.unwrapped._state, dtype=np.float64).reshape(-1)
+                if not x_initial.size or not np.all(np.isfinite(x_initial)):
+                    raise RuntimeError("Invalid initial modal state in PPO evaluation")
+                reset_info["x_modal"] = x_initial.tolist()
                 if not np.all(np.isfinite(np.asarray(obs, dtype=np.float64))):
                     raise RuntimeError(f"Environment reset produced non-finite observation (episode {ep}, MC {mc}).")
                 if episode_y_line is not None and not np.isclose(
@@ -1054,6 +1061,7 @@ def main() -> int:
                 policy_latency_ms: list[float] = []
                 omega_total_variation_rpm = 0.0
                 ap_total_variation_mm = 0.0
+                nominal_volume_mm3 = 0.0
                 previous_physical_command = None
                 while fair_eval_step < max_steps:
                     if fair_eval_step % args.policy_hold_env_steps == 0:
@@ -1113,6 +1121,17 @@ def main() -> int:
                     if not np.isclose(sim_time - action_times[-1], control_dt,
                                       rtol=1e-4, atol=1e-8):
                         raise RuntimeError("Environment-step duration differs from the configured RK4 dt*n_substeps.")
+                    # Integrate physical nominal removed volume on EVERY accepted
+                    # environment step; plotting record_every must never affect it.
+                    ae = float(info.get("ae_mm", env.unwrapped.plant.ae_default))
+                    if not np.isfinite(ae) or ae < 0:
+                        raise RuntimeError("Invalid radial immersion in volume integration")
+                    nominal_mrr = (float(env.unwrapped.plant.feed_per_tooth_mm)
+                                   * int(env.unwrapped.plant.N) / (2.0 * np.pi)
+                                   * float(physical_command[0])
+                                   * max(float(physical_command[1]), 0.0)
+                                   * ae)
+                    nominal_volume_mm3 += nominal_mrr * (sim_time - action_times[-1])
 
                     # Preserve the last sample as well as regular sampled steps;
                     # post-step samples correspond to post-step physical times.
@@ -1199,6 +1218,9 @@ def main() -> int:
                 }
                 run["summary"] = _rollout_summary(run)
                 run["summary"]["duration_s"] = float(sim_time - _safe_float(reset_info.get("t", 0.0), 0.0))
+                run["summary"]["nominal_removed_volume_mm3"] = float(nominal_volume_mm3)
+                run["summary"]["mean_nominal_mrr_mm3_s"] = float(
+                    nominal_volume_mm3 / run["summary"]["duration_s"])
                 run["summary"]["rms_w_m"] = float(np.sqrt(full_w_sum_sq / full_w_count)) if full_w_count else float("nan")
                 run["summary"]["max_abs_w_m"] = float(full_w_max) if full_w_count else float("nan")
                 run["summary"]["rms_force_N"] = float(np.sqrt(full_force_sum_sq / full_force_count)) if full_force_count else float("nan")
@@ -1363,13 +1385,16 @@ def main() -> int:
                     "inference_mean_wall_ms": summ["inference_mean_wall_ms"],
                     "inference_p95_wall_ms": summ["inference_p95_wall_ms"],
                     "feed_progress": summ["final_feed_progress"],
+                    "nominal_removed_volume_mm3": summ["nominal_removed_volume_mm3"],
+                    "mean_nominal_mrr_mm3_s": summ["mean_nominal_mrr_mm3_s"],
                     "pass_completed": summ["pass_completed"],
                     "terminated": run["terminated"],
                     "truncated": run["truncated"],
                     "termination_reason": run["termination_reason"],
                 })
             row = {"training_seed": seed, "scenario_index": episode["episode"], "n_mc": len(summaries)}
-            for name in ("return", "duration_s", "rms_w_m", "max_abs_w_m",
+            for name in ("return", "duration_s", "nominal_removed_volume_mm3",
+                         "mean_nominal_mrr_mm3_s", "rms_w_m", "max_abs_w_m",
                          "rms_force_N", "peak_force_N", "spindle_speed_total_variation_rpm",
                          "depth_total_variation_mm", "inference_mean_wall_ms",
                          "final_feed_progress"):

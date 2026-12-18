@@ -91,6 +91,14 @@ class PhasePlant:
         plant = base.plant
         self.plant = plant
         self.base = base
+        # V4 is validated only for the axial (z) force projection, fixed ae,
+        # and no extra process-damping force. Silent model mismatch is forbidden.
+        unsupported = []
+        if getattr(plant, "control_ae", False): unsupported.append("control_ae")
+        if getattr(plant, "use_process_damping", False): unsupported.append("use_process_damping")
+        if getattr(plant, "force_projection_mode", "z") != "z": unsupported.append("force_projection_mode")
+        if unsupported:
+            raise ValueError(f"V4 model does not support plant features: {unsupported}")
         self.control_ap = bool(getattr(plant, "control_ap", True))
 
         K_full = int(plant.K)
@@ -606,8 +614,10 @@ def build_mpc(model, pp: PhasePlant, sched: PhaseSchedule, M: int, a: argparse.N
     hard_marg = float(a.hard_w_margin)
     if not (0.0 < hard_marg <= 1.0):
         raise ValueError("--hard-w-margin must lie in (0,1].")
-    for nm, ex in (("w_hard_up", w), ("w_hard_dn", -w),
-                   ("wc_hard_up", wc), ("wc_hard_dn", -wc)):
+    hard_constraints = [("w_hard_up", w), ("w_hard_dn", -w)]
+    if a.limit_cutter_w:
+        hard_constraints.extend([("wc_hard_up", wc), ("wc_hard_dn", -wc)])
+    for nm, ex in hard_constraints:
         mpc.set_nl_cons(nm, ex, ub=hard_marg, soft_constraint=False)
 
     mpc.set_tvp_fun(mpc_tvp_fun(sched, mpc))
@@ -906,6 +916,13 @@ def run_episode(env, pp: PhasePlant, model, M, a, *, seed, reset_options, metada
     dtheta = a.dtheta_frac * pp.p
 
     obs, rinfo = env.reset(seed=seed, options=reset_options)
+    # Evaluation-only initial state needed for an actual paired reset contract.
+    # This information is never supplied to the optimizer or state estimator.
+    rinfo = dict(rinfo)
+    initial_modal = np.asarray(env.unwrapped._state, dtype=np.float64).reshape(-1)
+    if not initial_modal.size or not np.all(np.isfinite(initial_modal)):
+        raise RuntimeError("Invalid initial modal state in NMPC simulation")
+    rinfo["x_modal"] = initial_modal.tolist()
     oa = np.asarray(obs, dtype=np.float64).reshape(-1)
     ap_fixed = None
     if not pp.control_ap:
@@ -1236,8 +1253,27 @@ def run_episode(env, pp: PhasePlant, model, M, a, *, seed, reset_options, metada
     dth_full = dth[:-1] if dth.size > 1 else dth
     dth_err = (float(np.max(np.abs(dth_full - dtheta)) / dtheta)
                if dth_full.size else float("nan"))
+    # Full-step physical outcome integration. V4 logs every accepted env step.
+    force_values = np.asarray(logs["process"]["F_mag_N"], dtype=np.float64)
+    valid_force = force_values[np.isfinite(force_values)]
+    ae_vals = np.asarray(logs["process"].get("ae_mm", []), dtype=np.float64)
+    if ae_vals.size and not np.all(np.isfinite(ae_vals)):
+        ae_vals = np.where(np.isfinite(ae_vals), ae_vals, pp.ae)
+    feed_vals = np.asarray(logs["process"].get("feed_progress", []), dtype=np.float64)
+    if feed_vals.size and np.isfinite(feed_vals[-1]):
+        final_feed_progress = float(feed_vals[-1])
+    elif logs["observations"]:
+        final_feed_progress = float(1.0 - logs["observations"][-1][-2])
+    else:
+        final_feed_progress = float("nan")
     oms = np.asarray([pa[0] for pa in logs["physical_actions"]], dtype=np.float64)
     aps = np.asarray([pa[1] for pa in logs["physical_actions"]], dtype=np.float64)
+    if ae_vals.size != aps.size:
+        ae_vals = np.full(aps.size, float(pp.ae))
+    nominal_volume = float(np.sum(
+        (pp.ft * pp.N / (2.0 * np.pi)) * oms * np.maximum(aps, 0.0)
+        * np.maximum(ae_vals, 0.0) * pp.env_dt))
+    physical_duration = float(logs["times"][-1]) if logs["times"] else float("nan")
     uo = np.asarray(d["u_applied_omega"], dtype=np.float64)
     ua = np.asarray(d["u_applied_ap"], dtype=np.float64)
     dti = np.asarray(d["dt_interval_s"], dtype=np.float64)
@@ -1299,6 +1335,14 @@ def run_episode(env, pp: PhasePlant, model, M, a, *, seed, reset_options, metada
             "return": float(sum(logs["rewards"])), "length": int(len(logs["rewards"])),
             "max_abs_w_m": maxw,
             "rms_w_m": float(np.sqrt(np.mean(warr**2))) if warr.size else float("nan"),
+            "duration_s": physical_duration,
+            "nominal_removed_volume_mm3": nominal_volume,
+            "mean_nominal_mrr_mm3_s": float(nominal_volume / physical_duration) if physical_duration > 0 else float("nan"),
+            "rms_force_N": float(np.sqrt(np.mean(valid_force**2))) if valid_force.size else None,
+            "peak_force_N": float(np.max(np.abs(valid_force))) if valid_force.size else None,
+            "spindle_speed_total_variation_rpm": float(np.sum(np.abs(np.diff(oms)))*60/(2*np.pi)),
+            "depth_total_variation_mm": float(np.sum(np.abs(np.diff(aps)))) if pp.control_ap else None,
+            "final_feed_progress": float(final_feed_progress),
             "pass_completed": passed, "termination_reason": reason,
             "mpc_solve_feasible_frac": float(np.mean(d["feasible"])) if d["feasible"] else 0.0,
             "mpc_fallback_frac": float(np.mean(d["fallback_used"])) if d["fallback_used"] else 1.0,
@@ -1577,12 +1621,68 @@ def _full_pass_step_budget(length_m: float, feed_per_tooth_mm: float,
     return int(np.ceil(1.10 * length_m / (feed_m_s * env_dt)))
 
 
+
+def _paired_manifest(path: Path) -> dict[int, dict[int, list[dict]]]:
+    """Read PPO's authoritative full-step MC scenario manifest.
+
+    Fail closed for duplicate keys, missing numeric conditions or nonrectangular
+    scenario/replica sets. No random scenario generation happens in MPC.
+    """
+    import csv
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    result: dict[int, dict[int, list[dict]]] = {}
+    seen: set[tuple[int, int, int]] = set()
+    with path.open(newline="", encoding="utf-8") as source:
+        for row in csv.DictReader(source):
+            try:
+                seed = int(row["training_seed"])
+                ep = int(row["scenario_index"])
+                mc = int(row["mc_index"])
+                reset_seed = int(row["reset_seed"])
+                y = float(row["y_line_m"])
+            except (KeyError, TypeError, ValueError) as error:
+                raise ValueError(f"Invalid PPO pairing CSV row: {row}") from error
+            if any(v < 0 for v in (seed, ep, mc, reset_seed)) or not np.isfinite(y):
+                raise ValueError(f"Non-finite or negative paired scenario: {row}")
+            ap_text = row.get("ap_fixed_mm")
+            ap = float(ap_text) if ap_text not in (None, "") else None
+            if ap is not None and not np.isfinite(ap):
+                raise ValueError(f"Invalid finishing ap in paired scenario: {row}")
+            k = (seed, ep, mc)
+            if k in seen:
+                raise ValueError(f"Duplicate paired scenario key: {k}")
+            seen.add(k)
+            result.setdefault(seed, {}).setdefault(ep, []).append(
+                {"mc_index": mc, "reset_seed": reset_seed, "y_line_m": y, "ap_fixed_mm": ap})
+    if not seen:
+        raise ValueError("Empty pairing CSV")
+    for seed, scenarios in result.items():
+        reference = None
+        for ep, replicas in scenarios.items():
+            replicas.sort(key=lambda r: r["mc_index"])
+            indices = [r["mc_index"] for r in replicas]
+            if indices != list(range(len(indices))):
+                raise ValueError(f"seed {seed} ep {ep}: noncontiguous MC indices {indices}")
+            if reference is None:
+                reference = indices
+            elif indices != reference:
+                raise ValueError(f"seed {seed}: inconsistent MC replication between scenarios")
+    return result
+
+
 def main() -> int:
     P = argparse.ArgumentParser(description="Phase-domain pseudospectral NMPC+MHE.")
     P.add_argument("--env-id", default="CustomODEPlate-v0",
                    choices=["CustomODEPlate-v0", "CustomODEPlateFinish-v0"])
     P.add_argument("--seeds", nargs="+", type=int, default=[0])
     P.add_argument("--n-episodes", type=int, default=1)
+    P.add_argument("--scenario-manifest", type=str, default=None,
+                   help="physical_outcomes_replicas.csv from the patched PPO evaluation")
+    P.add_argument("--allow-undersampled-mhe", action="store_true",
+                   help="EXPLORATORY ONLY: bypass >=4 samples/cycle estimator sampling gate")
+    P.add_argument("--allow-restricted-mpc-speed", action="store_true",
+                   help="EXPLORATORY ONLY: allow MPC speed cap below physical action bound")
     P.add_argument("--out-dir", default="mpc_phase_trajectories")
     P.add_argument("--dt", type=float, default=None,
                    help="Plant RK substep [s].  Default AUTO: chosen so the control "
@@ -1659,6 +1759,8 @@ def main() -> int:
                         "Trial starting value, not a fitted optimum.")
     P.add_argument("--terminal-weight", type=float, default=1.0,
                    help="Terminal cost multiplier on the same physical vibration metric.")
+    P.add_argument("--limit-cutter-w", action=argparse.BooleanOptionalAction, default=True,
+                   help="Include predicted cutter-point hard displacement constraint")
     P.add_argument("--hard-w-margin", type=float, default=0.80,
                    help="Nominal, HARD sensor and cutter displacement limit / physical plant limit.")
     P.add_argument("--safety-guard", action=argparse.BooleanOptionalAction, default=False,
@@ -1717,7 +1819,27 @@ def main() -> int:
     P.add_argument("--verify-prediction", action="store_true",
                    help="Open-loop multi-step prediction of the full model vs the env.")
     P.add_argument("--verify-only", action="store_true")
+    P.add_argument("--preflight-only", action="store_true",
+                   help="Validate scenario, physical plant and phase sampling without solving NLPs")
     a = P.parse_args()
+    scenario_plan = _paired_manifest(Path(a.scenario_manifest)) if a.scenario_manifest else None
+    if scenario_plan is not None:
+        if a.y0 is not None or a.ap is not None:
+            P.error("--scenario-manifest cannot be mixed with manually overridden --y0/--ap")
+        explicit_seed_filter = set(a.seeds) if "--seeds" in sys.argv[1:] else set(scenario_plan)
+        missing_seeds = explicit_seed_filter - set(scenario_plan)
+        if missing_seeds:
+            P.error(f"Requested seeds not present in PPO scenario manifest: {sorted(missing_seeds)}")
+        a.seeds = sorted(explicit_seed_filter)
+    for covariance_scale in ("meas_w", "meas_wd", "proc_v", "proc_dF",
+                             "arr_eta", "arr_v", "arr_qh", "arr_dF"):
+        value = float(getattr(a, covariance_scale))
+        if not np.isfinite(value) or value <= 0:
+            P.error(f"MHE covariance scale --{covariance_scale.replace('_', '-')} must be positive finite")
+    if not np.isfinite(a.dtheta_frac) or a.dtheta_frac <= 0:
+        P.error("--dtheta-frac must be finite and positive")
+    if scenario_plan is not None and not a.omega_sampling_cap:
+        P.error("Paired MPC evaluation requires --omega-sampling-cap; disabling it breaks phase-grid realizability")
 
     if a.mpc_omega_floor_rpm is not None and (
             not np.isfinite(a.mpc_omega_floor_rpm) or a.mpc_omega_floor_rpm <= 0):
@@ -1790,6 +1912,22 @@ def main() -> int:
     dtheta = a.dtheta_frac * pp.p
     omega_cap = dtheta / pp.env_dt if a.omega_sampling_cap else float("inf")
     omega_hi = min(pp.omega_max, omega_cap)
+
+    # MHE observes the system only once per control interval, not once per RK4
+    # substep. Check its actual information sampling rate at the slowest spindle.
+    f_fast = float(np.max(pp.wn) / (2.0*np.pi))
+    f_sample_slowest = float(pp.omega_min / dtheta)
+    samples_per_cycle = f_sample_slowest / max(f_fast, 1e-30)
+    if samples_per_cycle < 4.0:
+        print(f"WARNING: MHE samples/cycle={samples_per_cycle:.3f} < 4 at minimum speed")
+        if scenario_plan is not None and not a.allow_undersampled_mhe:
+            raise ValueError("MHE undersampling in paired research experiment: "
+                             "a smaller dtheta-frac AND common finer environment step are required. "
+                             "Use --allow-undersampled-mhe only for labelled exploratory runs.")
+    if scenario_plan is not None and omega_hi < pp.omega_max * (1.0 - 1e-9) and not a.allow_restricted_mpc_speed:
+        raise ValueError("MPC effective speed range is narrower than PPO plant's action range. "
+                         "Use a common finer environment step and retrain PPO; "
+                         "--allow-restricted-mpc-speed is EXPLORATORY ONLY.")
 
     print(f"Phase-domain pseudospectral NMPC + MHE")
     print(f"  run budget: {a.max_env_steps} env steps"
@@ -1878,6 +2016,10 @@ def main() -> int:
           "(actual wall time depends on solved NLPs). Do not enlarge dtheta "
           "without a separate modal-resolution test.")
 
+    if a.preflight_only:
+        env.close()
+        print("NMPC/MHE paired preflight PASS; no NLP or trajectory was run")
+        return 0
     if a.verify_delay or a.verify_only:
         verify_delay(pp)
     if a.verify_force or a.verify_only:
@@ -1897,6 +2039,18 @@ def main() -> int:
     meta["obs_noise_std"] = float(env.unwrapped.obs_noise_std)
     meta.update(controller="mpc", estimator="mhe-phase", reward_id=a.reward)
     meta["mpc"] = {"framework": "do-mpc phase-domain pseudospectral",
+                   "effective_omega_max_rad_s": float(omega_hi),
+                   "limit_cutter_w": bool(a.limit_cutter_w),
+                   "hard_w_margin": float(a.hard_w_margin),
+                   "omega_rate_limit_rad_s2": float(a.omega_rate),
+                   "ap_rate_limit_mm_s": float(a.ap_rate),
+                   "safety_guard_enabled": bool(a.safety_guard),
+                   "controller_dtheta_rad": float(dtheta),
+                   "mhe_samples_per_fastest_cycle_at_min_rpm": float(samples_per_cycle),
+                   "undersampled_mhe_exploratory": bool(samples_per_cycle < 4.0),
+                   "omega_sampling_cap_enabled": bool(a.omega_sampling_cap),
+                   "mhe_sampling_bypass_requested": bool(a.allow_undersampled_mhe),
+                   "restricted_speed_bypass_requested": bool(a.allow_restricted_mpc_speed),
                    "n_modes": pp.K, "n_delay": M, "mpc_horizon": a.mpc_horizon,
                    "mhe_horizon": a.mhe_horizon, "dtheta_rad": a.dtheta_frac * pp.p,
                    "w_limit": pp.w_limit,
@@ -1929,7 +2083,30 @@ def main() -> int:
         a.nlp_compile_dir = compiled_dir
         for seed in a.seeds:
             trajs = []
-            for ep in range(a.n_episodes):
+            episodes = (sorted(scenario_plan[seed]) if scenario_plan is not None
+                        else list(range(a.n_episodes)))
+            for ep in episodes:
+                if scenario_plan is not None:
+                    rows = scenario_plan[seed][ep]
+                    mc_runs = []
+                    for case in rows:
+                        ro = {"y0": float(case["y_line_m"])}
+                        if not pp.control_ap:
+                            if case["ap_fixed_mm"] is None:
+                                raise ValueError("Finishing scenario manifest missing fixed axial depth")
+                            ro["ap"] = float(case["ap_fixed_mm"])
+                        actual_seed = int(case["reset_seed"])
+                        r = run_episode(env, pp, model, M, a, seed=actual_seed,
+                                        reset_options=ro, metadata=meta)
+                        r["mc_index"] = int(case["mc_index"])
+                        r["seed"] = actual_seed  # physical reset seed, not training seed
+                        r["episode"] = int(ep)
+                        mc_runs.append(r)
+                    trajs.append({"episode": int(ep), "seed": int(seed),
+                                  "metadata": meta, "runs": mc_runs, "n_mc": len(mc_runs),
+                                  "y_line_m": mc_runs[0]["y_line_m"],
+                                  "summary": mc_runs[0]["summary"]})
+                    continue
                 ro: dict[str, Any] = {}
                 if a.y0 is not None:
                     ro["y0"] = float(np.clip(a.y0, 0.0, pp.L2))

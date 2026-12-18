@@ -19,6 +19,7 @@ logs, evaluation trajectories, plots). You do not pass output directories by han
 from __future__ import annotations
 
 import argparse
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -28,6 +29,8 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _SCRIPTS_DIR.parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
+
+from experiment_contract import resolve_env_options, resolve_noise_flags, resolve_mpc_config_argv, validate_mpc_passthrough_args
 
 from run_paths import (  # noqa: E402
     DEFAULT_OUTPUT_ROOT,
@@ -91,7 +94,7 @@ def _load_experiment_config(path: Path, *, _stack: tuple[Path, ...] = ()) -> dic
 def _flatten_train_cfg(cfg: dict[str, Any]) -> dict[str, Any]:
     """Lift nested timing/train/noise keys to the flat trainer CLI namespace."""
     flat = dict(cfg)
-    for section in ("timing", "train", "noise"):
+    for section in ("timing", "train"):
         block = flat.pop(section, None)
         if isinstance(block, dict):
             for key, value in block.items():
@@ -145,6 +148,18 @@ def _bool_flag(name: str, value: bool) -> list[str]:
 def _config_to_train_argv(cfg: dict[str, Any], overrides: argparse.Namespace) -> list[str]:
     """Translate YAML + CLI overrides into train_ppo_unified.py argv."""
     merged = dict(cfg)
+    # Resolve plant/noise/reward into actual Gym kwargs. Never let a reward map
+    # accidentally reach --reward (which expects an ID string).
+    extras = resolve_env_options(merged)
+    for k, v in resolve_noise_flags(merged).items():
+        merged.setdefault(k, v)
+    reward_cfg = merged.get("reward")
+    if isinstance(reward_cfg, str):  # compatibility with older YAML
+        merged.setdefault("reward_id", reward_cfg)
+    elif reward_cfg is not None and not isinstance(reward_cfg, dict):
+        raise ValueError("reward must be a mapping or a legacy ID string")
+    if not merged.get("reward_id"):
+        raise ValueError("Set reward_id: productive/dense/etc in the YAML")
     evaluation = merged.pop("evaluation", None)
     if evaluation is not None and not isinstance(evaluation, dict):
         raise SystemExit("'evaluation' in the config must be a mapping.")
@@ -153,7 +168,6 @@ def _config_to_train_argv(cfg: dict[str, Any], overrides: argparse.Namespace) ->
     for key in (
         "seeds",
         "env_id",
-        "reward",
         "ap_max",
         "output_root",
         "run_name",
@@ -186,6 +200,8 @@ def _config_to_train_argv(cfg: dict[str, Any], overrides: argparse.Namespace) ->
         if value is not None:
             merged[key] = value
 
+    if getattr(overrides, "reward", None) is not None:
+        merged["reward_id"] = overrides.reward
     if getattr(overrides, "randomize_y0", None) is not None:
         merged["randomize_y0"] = bool(overrides.randomize_y0)
     if getattr(overrides, "progress_bar", None) is not None:
@@ -212,7 +228,9 @@ def _config_to_train_argv(cfg: dict[str, Any], overrides: argparse.Namespace) ->
 
     is_finishing = str(merged.get("env_id", "") or "") == "CustomODEPlateFinish-v0"
     add_opt("--env-id", "env_id")
-    add_opt("--reward", "reward")
+    add_opt("--reward", "reward_id")
+    # The trainer validates and stores the exact forwarded environment settings.
+    argv.extend(["--env-kwargs-json", json.dumps(extras, allow_nan=False)])
     add_opt("--ap-max", "ap_max", condition=is_finishing)
     add_opt("--output-root", "output_root")
     add_opt("--run-name", "run_name")
@@ -287,6 +305,10 @@ def cmd_train(args: argparse.Namespace) -> int:
     run_dir = _find_new_run_dir(output_root, before)
     write_latest_pointer(run_dir, output_root)
     frozen = dict(cfg)
+    # Training_config.json remains authoritative; this records the actual CLI
+    # for precise replay when command-line overrides modified inherited YAML.
+    frozen["_train_argv_executed"] = train_argv[2:]
+    frozen["_effective_env_extra_kwargs"] = resolve_env_options(cfg)
     frozen["_source_config"] = str(config_path)
     frozen["_run_dir"] = str(run_dir)
     _dump_yaml(run_dir / "config.yaml", frozen)
@@ -405,6 +427,7 @@ def _training_settings_for_mpc(run_dir: Path) -> dict[str, Any]:
             "dynamics_uncertainty_std", kwargs.get("dynamics_uncertainty_std", 0.0)
         ),
         "randomize_y0": env.get("randomize_y0", kwargs.get("randomize_y0", True)),
+        "env_kwargs": dict(kwargs),
     }
 
 
@@ -451,8 +474,28 @@ def cmd_mpc(args: argparse.Namespace) -> int:
                 argv.extend(["--seeds", *[str(int(s)) for s in seeds]])
         except FileNotFoundError:
             pass
+    # Pair against the actual PPO MC protocol, never infer seeds by guessing
+    # an MPC-specific arithmetic offset.
+    scenario_csv = evaluation_dir(run_dir) / "physical_outcomes_replicas.csv"
+    if not scenario_csv.is_file():
+        raise SystemExit(f"Missing {scenario_csv}; run experiment.py eval first")
+    argv.extend(["--scenario-manifest", str(scenario_csv)])
+    argv.extend(["--plant-override", json.dumps(settings["env_kwargs"], allow_nan=False)])
+    # Do not bypass NMPC's safety/actuator constraints to force an artificial
+    # fair-comparison label. Load independently documented NMPC/MHE parameters.
+    # The comparator reports unequal controller constraints as NON-CERTIFIED.
+    config_file = run_dir / "config.yaml"
+    frozen_mpc = (_load_yaml(config_file).get("mpc", {})
+                  if config_file.is_file() else {})
+    argv.extend(resolve_mpc_config_argv(frozen_mpc))
+    if settings["max_episode_steps"] is not None:
+        argv.extend(["--max-env-steps", str(int(settings["max_episode_steps"]))])
     if args.extra:
-        argv.extend(args.extra)
+        extra_cli = list(args.extra)
+        if extra_cli and extra_cli[0] == "--":
+            extra_cli.pop(0)
+        validate_mpc_passthrough_args(extra_cli)
+        argv.extend(extra_cli)
     _run_subprocess(argv)
     print(f"\nMPC artifacts: {out}")
     return 0
@@ -472,6 +515,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
         "--run-dir",
         str(run_dir),
     ]
+    argv.extend(["--study-design", args.study_design])
     if args.allow_mismatch:
         argv.append("--allow-mismatch")
     if args.seeds:
@@ -658,6 +702,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Compare RL evaluation vs NMPC under <run-dir>/comparison.",
     )
     _add_run_select_args(p_compare)
+    p_compare.add_argument("--study-design", choices=("equal-authority", "as-designed"),
+                           default="equal-authority",
+                           help="Equal-authority algorithm study or explicitly as-designed controller-system study")
     p_compare.add_argument("--seeds", nargs="*", type=int, default=None)
     p_compare.add_argument(
         "--allow-mismatch",

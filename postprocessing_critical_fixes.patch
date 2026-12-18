@@ -1,0 +1,2209 @@
+--- a/scripts/experiment.py
++++ b/scripts/experiment.py
+@@ -19,6 +19,7 @@
+ from __future__ import annotations
+ 
+ import argparse
++import json
+ import subprocess
+ import sys
+ from pathlib import Path
+@@ -28,6 +29,8 @@
+ _REPO_ROOT = _SCRIPTS_DIR.parent
+ if str(_SCRIPTS_DIR) not in sys.path:
+     sys.path.insert(0, str(_SCRIPTS_DIR))
++
++from experiment_contract import resolve_env_options, resolve_noise_flags, resolve_mpc_config_argv, validate_mpc_passthrough_args
+ 
+ from run_paths import (  # noqa: E402
+     DEFAULT_OUTPUT_ROOT,
+@@ -91,7 +94,7 @@
+ def _flatten_train_cfg(cfg: dict[str, Any]) -> dict[str, Any]:
+     """Lift nested timing/train/noise keys to the flat trainer CLI namespace."""
+     flat = dict(cfg)
+-    for section in ("timing", "train", "noise"):
++    for section in ("timing", "train"):
+         block = flat.pop(section, None)
+         if isinstance(block, dict):
+             for key, value in block.items():
+@@ -145,6 +148,18 @@
+ def _config_to_train_argv(cfg: dict[str, Any], overrides: argparse.Namespace) -> list[str]:
+     """Translate YAML + CLI overrides into train_ppo_unified.py argv."""
+     merged = dict(cfg)
++    # Resolve plant/noise/reward into actual Gym kwargs. Never let a reward map
++    # accidentally reach --reward (which expects an ID string).
++    extras = resolve_env_options(merged)
++    for k, v in resolve_noise_flags(merged).items():
++        merged.setdefault(k, v)
++    reward_cfg = merged.get("reward")
++    if isinstance(reward_cfg, str):  # compatibility with older YAML
++        merged.setdefault("reward_id", reward_cfg)
++    elif reward_cfg is not None and not isinstance(reward_cfg, dict):
++        raise ValueError("reward must be a mapping or a legacy ID string")
++    if not merged.get("reward_id"):
++        raise ValueError("Set reward_id: productive/dense/etc in the YAML")
+     evaluation = merged.pop("evaluation", None)
+     if evaluation is not None and not isinstance(evaluation, dict):
+         raise SystemExit("'evaluation' in the config must be a mapping.")
+@@ -153,7 +168,6 @@
+     for key in (
+         "seeds",
+         "env_id",
+-        "reward",
+         "ap_max",
+         "output_root",
+         "run_name",
+@@ -186,6 +200,8 @@
+         if value is not None:
+             merged[key] = value
+ 
++    if getattr(overrides, "reward", None) is not None:
++        merged["reward_id"] = overrides.reward
+     if getattr(overrides, "randomize_y0", None) is not None:
+         merged["randomize_y0"] = bool(overrides.randomize_y0)
+     if getattr(overrides, "progress_bar", None) is not None:
+@@ -212,7 +228,9 @@
+ 
+     is_finishing = str(merged.get("env_id", "") or "") == "CustomODEPlateFinish-v0"
+     add_opt("--env-id", "env_id")
+-    add_opt("--reward", "reward")
++    add_opt("--reward", "reward_id")
++    # The trainer validates and stores the exact forwarded environment settings.
++    argv.extend(["--env-kwargs-json", json.dumps(extras, allow_nan=False)])
+     add_opt("--ap-max", "ap_max", condition=is_finishing)
+     add_opt("--output-root", "output_root")
+     add_opt("--run-name", "run_name")
+@@ -287,6 +305,10 @@
+     run_dir = _find_new_run_dir(output_root, before)
+     write_latest_pointer(run_dir, output_root)
+     frozen = dict(cfg)
++    # Training_config.json remains authoritative; this records the actual CLI
++    # for precise replay when command-line overrides modified inherited YAML.
++    frozen["_train_argv_executed"] = train_argv[2:]
++    frozen["_effective_env_extra_kwargs"] = resolve_env_options(cfg)
+     frozen["_source_config"] = str(config_path)
+     frozen["_run_dir"] = str(run_dir)
+     _dump_yaml(run_dir / "config.yaml", frozen)
+@@ -405,6 +427,7 @@
+             "dynamics_uncertainty_std", kwargs.get("dynamics_uncertainty_std", 0.0)
+         ),
+         "randomize_y0": env.get("randomize_y0", kwargs.get("randomize_y0", True)),
++        "env_kwargs": dict(kwargs),
+     }
+ 
+ 
+@@ -451,8 +474,28 @@
+                 argv.extend(["--seeds", *[str(int(s)) for s in seeds]])
+         except FileNotFoundError:
+             pass
++    # Pair against the actual PPO MC protocol, never infer seeds by guessing
++    # an MPC-specific arithmetic offset.
++    scenario_csv = evaluation_dir(run_dir) / "physical_outcomes_replicas.csv"
++    if not scenario_csv.is_file():
++        raise SystemExit(f"Missing {scenario_csv}; run experiment.py eval first")
++    argv.extend(["--scenario-manifest", str(scenario_csv)])
++    argv.extend(["--plant-override", json.dumps(settings["env_kwargs"], allow_nan=False)])
++    # Do not bypass NMPC's safety/actuator constraints to force an artificial
++    # fair-comparison label. Load independently documented NMPC/MHE parameters.
++    # The comparator reports unequal controller constraints as NON-CERTIFIED.
++    config_file = run_dir / "config.yaml"
++    frozen_mpc = (_load_yaml(config_file).get("mpc", {})
++                  if config_file.is_file() else {})
++    argv.extend(resolve_mpc_config_argv(frozen_mpc))
++    if settings["max_episode_steps"] is not None:
++        argv.extend(["--max-env-steps", str(int(settings["max_episode_steps"]))])
+     if args.extra:
+-        argv.extend(args.extra)
++        extra_cli = list(args.extra)
++        if extra_cli and extra_cli[0] == "--":
++            extra_cli.pop(0)
++        validate_mpc_passthrough_args(extra_cli)
++        argv.extend(extra_cli)
+     _run_subprocess(argv)
+     print(f"\nMPC artifacts: {out}")
+     return 0
+@@ -472,6 +515,7 @@
+         "--run-dir",
+         str(run_dir),
+     ]
++    argv.extend(["--study-design", args.study_design])
+     if args.allow_mismatch:
+         argv.append("--allow-mismatch")
+     if args.seeds:
+@@ -658,6 +702,9 @@
+         help="Compare RL evaluation vs NMPC under <run-dir>/comparison.",
+     )
+     _add_run_select_args(p_compare)
++    p_compare.add_argument("--study-design", choices=("equal-authority", "as-designed"),
++                           default="equal-authority",
++                           help="Equal-authority algorithm study or explicitly as-designed controller-system study")
+     p_compare.add_argument("--seeds", nargs="*", type=int, default=None)
+     p_compare.add_argument(
+         "--allow-mismatch",
+--- a/scripts/train_ppo_unified.py
++++ b/scripts/train_ppo_unified.py
+@@ -499,6 +499,8 @@
+         help="Subprocess start method. 'spawn' is the safest cross-platform default.",
+     )
+ 
++    parser.add_argument("--env-kwargs-json", default=None,
++                        help="Validated JSON map of physical plant/reward/noise kwargs from experiment YAML.")
+     parser.add_argument("--dt", type=float, default=DEFAULT_DT, help="RK4 integration substep [s].")
+     parser.add_argument("--n-substeps", type=int, default=DEFAULT_N_SUBSTEPS,
+                         help="RK4 substeps per 1 ms environment/safety step.")
+@@ -566,10 +568,12 @@
+ 
+     if args.controller_hold_env_steps <= 0:
+         raise ValueError("--controller-hold-env-steps must be positive.")
++    # Gamma/GAE constants describe 1 ms of physical time, not one env step.
++    physical_exponent = args.dt * args.n_substeps * args.controller_hold_env_steps / 1.0e-3
+     if args.gamma is None:
+-        args.gamma = PPO_GAMMA_PER_ENV_STEP ** args.controller_hold_env_steps
++        args.gamma = PPO_GAMMA_PER_ENV_STEP ** physical_exponent
+     if args.gae_lambda is None:
+-        args.gae_lambda = PPO_GAE_LAMBDA_PER_ENV_STEP ** args.controller_hold_env_steps
++        args.gae_lambda = PPO_GAE_LAMBDA_PER_ENV_STEP ** physical_exponent
+ 
+     if args.env_id == ENV_ID_FINISHING:
+         if args.ap_max is None:
+@@ -660,12 +664,31 @@
+     )
+     if args.reward in {"productive", "dense"}:
+         kwargs.update(REWARD_KWARGS)
++    if args.env_kwargs_json is not None:
++        extra = json.loads(args.env_kwargs_json)
++        if not isinstance(extra, dict):
++            raise ValueError("--env-kwargs-json must decode to an object")
++        forbidden = {"dt", "n_substeps", "max_episode_steps", "episode_step_limit",
++                     "reward_id", "randomize_y0", "dynamics_uncertainty_std"}
++        if set(extra) & forbidden:
++            raise ValueError(f"Environment JSON may not override trainer-controlled keys: {sorted(set(extra) & forbidden)}")
++        from experiment_contract import PLANT_KEYS, REWARD_KEYS
++        allowed = PLANT_KEYS | REWARD_KEYS | {"process_noise_std", "obs_noise_std"}
++        if set(extra) - allowed:
++            raise ValueError(f"Unknown environment JSON keys: {sorted(set(extra) - allowed)}")
++        kwargs.update(extra)
+     if args.env_id == ENV_ID_FINISHING:
+         kwargs["ap_max"] = float(args.ap_max)
+         # REWARD_KWARGS above sets productivity_weight=420 for all dense/productive
+         # runs; finishing must keep the registration-specific weight (40.0) so the
+         # finishing objective is not silently changed to the roughing scale.
+-        kwargs["productivity_weight"] = DEFAULT_FINISH_PRODUCTIVITY_WEIGHT
++        if args.env_kwargs_json is None or "productivity_weight" not in extra:
++            kwargs["productivity_weight"] = DEFAULT_FINISH_PRODUCTIVITY_WEIGHT
++    # Scale running per-step reward so terminal/running trade-off is invariant
++    # to changing the physical integration/observation environment timestep.
++    if "running_reward_scale" in kwargs:
++        kwargs["running_reward_scale"] = (float(kwargs["running_reward_scale"])
++                                          * (args.dt * args.n_substeps / 1.0e-3))
+     return kwargs
+ 
+ 
+@@ -783,7 +806,7 @@
+ def _preflight(args: argparse.Namespace, env_kwargs: dict[str, Any]) -> tuple[dict[str, Any], list[float], float]:
+     """Instantiate the real project environment and validate key assumptions."""
+     register_envs()
+-    probe = gym.make(args.env_id, **env_kwargs)
++    probe = gym_make_plate(args.env_id, **env_kwargs)
+     try:
+         if not isinstance(probe.action_space, gym.spaces.Box):
+             raise TypeError(
+--- a/scripts/eval_policy.py
++++ b/scripts/eval_policy.py
+@@ -1009,6 +1009,13 @@
+             for mc in range(args.n_mc):
+                 run_seed = args.evaluation_seed + ep * args.n_mc + mc
+                 obs, reset_info = env.reset(seed=run_seed, options=reset_options)
++                # OFFLINE pairing only: read the physical initial modal state
++                # after reset. The policy still receives only its observation.
++                reset_info = dict(reset_info)
++                x_initial = np.asarray(env.unwrapped._state, dtype=np.float64).reshape(-1)
++                if not x_initial.size or not np.all(np.isfinite(x_initial)):
++                    raise RuntimeError("Invalid initial modal state in PPO evaluation")
++                reset_info["x_modal"] = x_initial.tolist()
+                 if not np.all(np.isfinite(np.asarray(obs, dtype=np.float64))):
+                     raise RuntimeError(f"Environment reset produced non-finite observation (episode {ep}, MC {mc}).")
+                 if episode_y_line is not None and not np.isclose(
+@@ -1054,6 +1061,7 @@
+                 policy_latency_ms: list[float] = []
+                 omega_total_variation_rpm = 0.0
+                 ap_total_variation_mm = 0.0
++                nominal_volume_mm3 = 0.0
+                 previous_physical_command = None
+                 while fair_eval_step < max_steps:
+                     if fair_eval_step % args.policy_hold_env_steps == 0:
+@@ -1113,6 +1121,17 @@
+                     if not np.isclose(sim_time - action_times[-1], control_dt,
+                                       rtol=1e-4, atol=1e-8):
+                         raise RuntimeError("Environment-step duration differs from the configured RK4 dt*n_substeps.")
++                    # Integrate physical nominal removed volume on EVERY accepted
++                    # environment step; plotting record_every must never affect it.
++                    ae = float(info.get("ae_mm", env.unwrapped.plant.ae_default))
++                    if not np.isfinite(ae) or ae < 0:
++                        raise RuntimeError("Invalid radial immersion in volume integration")
++                    nominal_mrr = (float(env.unwrapped.plant.feed_per_tooth_mm)
++                                   * int(env.unwrapped.plant.N) / (2.0 * np.pi)
++                                   * float(physical_command[0])
++                                   * max(float(physical_command[1]), 0.0)
++                                   * ae)
++                    nominal_volume_mm3 += nominal_mrr * (sim_time - action_times[-1])
+ 
+                     # Preserve the last sample as well as regular sampled steps;
+                     # post-step samples correspond to post-step physical times.
+@@ -1199,6 +1218,9 @@
+                 }
+                 run["summary"] = _rollout_summary(run)
+                 run["summary"]["duration_s"] = float(sim_time - _safe_float(reset_info.get("t", 0.0), 0.0))
++                run["summary"]["nominal_removed_volume_mm3"] = float(nominal_volume_mm3)
++                run["summary"]["mean_nominal_mrr_mm3_s"] = float(
++                    nominal_volume_mm3 / run["summary"]["duration_s"])
+                 run["summary"]["rms_w_m"] = float(np.sqrt(full_w_sum_sq / full_w_count)) if full_w_count else float("nan")
+                 run["summary"]["max_abs_w_m"] = float(full_w_max) if full_w_count else float("nan")
+                 run["summary"]["rms_force_N"] = float(np.sqrt(full_force_sum_sq / full_force_count)) if full_force_count else float("nan")
+@@ -1363,13 +1385,16 @@
+                     "inference_mean_wall_ms": summ["inference_mean_wall_ms"],
+                     "inference_p95_wall_ms": summ["inference_p95_wall_ms"],
+                     "feed_progress": summ["final_feed_progress"],
++                    "nominal_removed_volume_mm3": summ["nominal_removed_volume_mm3"],
++                    "mean_nominal_mrr_mm3_s": summ["mean_nominal_mrr_mm3_s"],
+                     "pass_completed": summ["pass_completed"],
+                     "terminated": run["terminated"],
+                     "truncated": run["truncated"],
+                     "termination_reason": run["termination_reason"],
+                 })
+             row = {"training_seed": seed, "scenario_index": episode["episode"], "n_mc": len(summaries)}
+-            for name in ("return", "duration_s", "rms_w_m", "max_abs_w_m",
++            for name in ("return", "duration_s", "nominal_removed_volume_mm3",
++                         "mean_nominal_mrr_mm3_s", "rms_w_m", "max_abs_w_m",
+                          "rms_force_N", "peak_force_N", "spindle_speed_total_variation_rpm",
+                          "depth_total_variation_mm", "inference_mean_wall_ms",
+                          "final_feed_progress"):
+--- a/scripts/MPC/mpc_face_milling_chatgpt_V4.py
++++ b/scripts/MPC/mpc_face_milling_chatgpt_V4.py
+@@ -91,6 +91,14 @@
+         plant = base.plant
+         self.plant = plant
+         self.base = base
++        # V4 is validated only for the axial (z) force projection, fixed ae,
++        # and no extra process-damping force. Silent model mismatch is forbidden.
++        unsupported = []
++        if getattr(plant, "control_ae", False): unsupported.append("control_ae")
++        if getattr(plant, "use_process_damping", False): unsupported.append("use_process_damping")
++        if getattr(plant, "force_projection_mode", "z") != "z": unsupported.append("force_projection_mode")
++        if unsupported:
++            raise ValueError(f"V4 model does not support plant features: {unsupported}")
+         self.control_ap = bool(getattr(plant, "control_ap", True))
+ 
+         K_full = int(plant.K)
+@@ -606,8 +614,10 @@
+     hard_marg = float(a.hard_w_margin)
+     if not (0.0 < hard_marg <= 1.0):
+         raise ValueError("--hard-w-margin must lie in (0,1].")
+-    for nm, ex in (("w_hard_up", w), ("w_hard_dn", -w),
+-                   ("wc_hard_up", wc), ("wc_hard_dn", -wc)):
++    hard_constraints = [("w_hard_up", w), ("w_hard_dn", -w)]
++    if a.limit_cutter_w:
++        hard_constraints.extend([("wc_hard_up", wc), ("wc_hard_dn", -wc)])
++    for nm, ex in hard_constraints:
+         mpc.set_nl_cons(nm, ex, ub=hard_marg, soft_constraint=False)
+ 
+     mpc.set_tvp_fun(mpc_tvp_fun(sched, mpc))
+@@ -906,6 +916,13 @@
+     dtheta = a.dtheta_frac * pp.p
+ 
+     obs, rinfo = env.reset(seed=seed, options=reset_options)
++    # Evaluation-only initial state needed for an actual paired reset contract.
++    # This information is never supplied to the optimizer or state estimator.
++    rinfo = dict(rinfo)
++    initial_modal = np.asarray(env.unwrapped._state, dtype=np.float64).reshape(-1)
++    if not initial_modal.size or not np.all(np.isfinite(initial_modal)):
++        raise RuntimeError("Invalid initial modal state in NMPC simulation")
++    rinfo["x_modal"] = initial_modal.tolist()
+     oa = np.asarray(obs, dtype=np.float64).reshape(-1)
+     ap_fixed = None
+     if not pp.control_ap:
+@@ -1236,8 +1253,27 @@
+     dth_full = dth[:-1] if dth.size > 1 else dth
+     dth_err = (float(np.max(np.abs(dth_full - dtheta)) / dtheta)
+                if dth_full.size else float("nan"))
++    # Full-step physical outcome integration. V4 logs every accepted env step.
++    force_values = np.asarray(logs["process"]["F_mag_N"], dtype=np.float64)
++    valid_force = force_values[np.isfinite(force_values)]
++    ae_vals = np.asarray(logs["process"].get("ae_mm", []), dtype=np.float64)
++    if ae_vals.size and not np.all(np.isfinite(ae_vals)):
++        ae_vals = np.where(np.isfinite(ae_vals), ae_vals, pp.ae)
++    feed_vals = np.asarray(logs["process"].get("feed_progress", []), dtype=np.float64)
++    if feed_vals.size and np.isfinite(feed_vals[-1]):
++        final_feed_progress = float(feed_vals[-1])
++    elif logs["observations"]:
++        final_feed_progress = float(1.0 - logs["observations"][-1][-2])
++    else:
++        final_feed_progress = float("nan")
+     oms = np.asarray([pa[0] for pa in logs["physical_actions"]], dtype=np.float64)
+     aps = np.asarray([pa[1] for pa in logs["physical_actions"]], dtype=np.float64)
++    if ae_vals.size != aps.size:
++        ae_vals = np.full(aps.size, float(pp.ae))
++    nominal_volume = float(np.sum(
++        (pp.ft * pp.N / (2.0 * np.pi)) * oms * np.maximum(aps, 0.0)
++        * np.maximum(ae_vals, 0.0) * pp.env_dt))
++    physical_duration = float(logs["times"][-1]) if logs["times"] else float("nan")
+     uo = np.asarray(d["u_applied_omega"], dtype=np.float64)
+     ua = np.asarray(d["u_applied_ap"], dtype=np.float64)
+     dti = np.asarray(d["dt_interval_s"], dtype=np.float64)
+@@ -1299,6 +1335,14 @@
+             "return": float(sum(logs["rewards"])), "length": int(len(logs["rewards"])),
+             "max_abs_w_m": maxw,
+             "rms_w_m": float(np.sqrt(np.mean(warr**2))) if warr.size else float("nan"),
++            "duration_s": physical_duration,
++            "nominal_removed_volume_mm3": nominal_volume,
++            "mean_nominal_mrr_mm3_s": float(nominal_volume / physical_duration) if physical_duration > 0 else float("nan"),
++            "rms_force_N": float(np.sqrt(np.mean(valid_force**2))) if valid_force.size else None,
++            "peak_force_N": float(np.max(np.abs(valid_force))) if valid_force.size else None,
++            "spindle_speed_total_variation_rpm": float(np.sum(np.abs(np.diff(oms)))*60/(2*np.pi)),
++            "depth_total_variation_mm": float(np.sum(np.abs(np.diff(aps)))) if pp.control_ap else None,
++            "final_feed_progress": float(final_feed_progress),
+             "pass_completed": passed, "termination_reason": reason,
+             "mpc_solve_feasible_frac": float(np.mean(d["feasible"])) if d["feasible"] else 0.0,
+             "mpc_fallback_frac": float(np.mean(d["fallback_used"])) if d["fallback_used"] else 1.0,
+@@ -1577,12 +1621,68 @@
+     return int(np.ceil(1.10 * length_m / (feed_m_s * env_dt)))
+ 
+ 
++
++def _paired_manifest(path: Path) -> dict[int, dict[int, list[dict]]]:
++    """Read PPO's authoritative full-step MC scenario manifest.
++
++    Fail closed for duplicate keys, missing numeric conditions or nonrectangular
++    scenario/replica sets. No random scenario generation happens in MPC.
++    """
++    import csv
++    if not path.is_file():
++        raise FileNotFoundError(path)
++    result: dict[int, dict[int, list[dict]]] = {}
++    seen: set[tuple[int, int, int]] = set()
++    with path.open(newline="", encoding="utf-8") as source:
++        for row in csv.DictReader(source):
++            try:
++                seed = int(row["training_seed"])
++                ep = int(row["scenario_index"])
++                mc = int(row["mc_index"])
++                reset_seed = int(row["reset_seed"])
++                y = float(row["y_line_m"])
++            except (KeyError, TypeError, ValueError) as error:
++                raise ValueError(f"Invalid PPO pairing CSV row: {row}") from error
++            if any(v < 0 for v in (seed, ep, mc, reset_seed)) or not np.isfinite(y):
++                raise ValueError(f"Non-finite or negative paired scenario: {row}")
++            ap_text = row.get("ap_fixed_mm")
++            ap = float(ap_text) if ap_text not in (None, "") else None
++            if ap is not None and not np.isfinite(ap):
++                raise ValueError(f"Invalid finishing ap in paired scenario: {row}")
++            k = (seed, ep, mc)
++            if k in seen:
++                raise ValueError(f"Duplicate paired scenario key: {k}")
++            seen.add(k)
++            result.setdefault(seed, {}).setdefault(ep, []).append(
++                {"mc_index": mc, "reset_seed": reset_seed, "y_line_m": y, "ap_fixed_mm": ap})
++    if not seen:
++        raise ValueError("Empty pairing CSV")
++    for seed, scenarios in result.items():
++        reference = None
++        for ep, replicas in scenarios.items():
++            replicas.sort(key=lambda r: r["mc_index"])
++            indices = [r["mc_index"] for r in replicas]
++            if indices != list(range(len(indices))):
++                raise ValueError(f"seed {seed} ep {ep}: noncontiguous MC indices {indices}")
++            if reference is None:
++                reference = indices
++            elif indices != reference:
++                raise ValueError(f"seed {seed}: inconsistent MC replication between scenarios")
++    return result
++
++
+ def main() -> int:
+     P = argparse.ArgumentParser(description="Phase-domain pseudospectral NMPC+MHE.")
+     P.add_argument("--env-id", default="CustomODEPlate-v0",
+                    choices=["CustomODEPlate-v0", "CustomODEPlateFinish-v0"])
+     P.add_argument("--seeds", nargs="+", type=int, default=[0])
+     P.add_argument("--n-episodes", type=int, default=1)
++    P.add_argument("--scenario-manifest", type=str, default=None,
++                   help="physical_outcomes_replicas.csv from the patched PPO evaluation")
++    P.add_argument("--allow-undersampled-mhe", action="store_true",
++                   help="EXPLORATORY ONLY: bypass >=4 samples/cycle estimator sampling gate")
++    P.add_argument("--allow-restricted-mpc-speed", action="store_true",
++                   help="EXPLORATORY ONLY: allow MPC speed cap below physical action bound")
+     P.add_argument("--out-dir", default="mpc_phase_trajectories")
+     P.add_argument("--dt", type=float, default=None,
+                    help="Plant RK substep [s].  Default AUTO: chosen so the control "
+@@ -1659,6 +1759,8 @@
+                         "Trial starting value, not a fitted optimum.")
+     P.add_argument("--terminal-weight", type=float, default=1.0,
+                    help="Terminal cost multiplier on the same physical vibration metric.")
++    P.add_argument("--limit-cutter-w", action=argparse.BooleanOptionalAction, default=True,
++                   help="Include predicted cutter-point hard displacement constraint")
+     P.add_argument("--hard-w-margin", type=float, default=0.80,
+                    help="Nominal, HARD sensor and cutter displacement limit / physical plant limit.")
+     P.add_argument("--safety-guard", action=argparse.BooleanOptionalAction, default=False,
+@@ -1717,7 +1819,27 @@
+     P.add_argument("--verify-prediction", action="store_true",
+                    help="Open-loop multi-step prediction of the full model vs the env.")
+     P.add_argument("--verify-only", action="store_true")
++    P.add_argument("--preflight-only", action="store_true",
++                   help="Validate scenario, physical plant and phase sampling without solving NLPs")
+     a = P.parse_args()
++    scenario_plan = _paired_manifest(Path(a.scenario_manifest)) if a.scenario_manifest else None
++    if scenario_plan is not None:
++        if a.y0 is not None or a.ap is not None:
++            P.error("--scenario-manifest cannot be mixed with manually overridden --y0/--ap")
++        explicit_seed_filter = set(a.seeds) if "--seeds" in sys.argv[1:] else set(scenario_plan)
++        missing_seeds = explicit_seed_filter - set(scenario_plan)
++        if missing_seeds:
++            P.error(f"Requested seeds not present in PPO scenario manifest: {sorted(missing_seeds)}")
++        a.seeds = sorted(explicit_seed_filter)
++    for covariance_scale in ("meas_w", "meas_wd", "proc_v", "proc_dF",
++                             "arr_eta", "arr_v", "arr_qh", "arr_dF"):
++        value = float(getattr(a, covariance_scale))
++        if not np.isfinite(value) or value <= 0:
++            P.error(f"MHE covariance scale --{covariance_scale.replace('_', '-')} must be positive finite")
++    if not np.isfinite(a.dtheta_frac) or a.dtheta_frac <= 0:
++        P.error("--dtheta-frac must be finite and positive")
++    if scenario_plan is not None and not a.omega_sampling_cap:
++        P.error("Paired MPC evaluation requires --omega-sampling-cap; disabling it breaks phase-grid realizability")
+ 
+     if a.mpc_omega_floor_rpm is not None and (
+             not np.isfinite(a.mpc_omega_floor_rpm) or a.mpc_omega_floor_rpm <= 0):
+@@ -1790,6 +1912,22 @@
+     dtheta = a.dtheta_frac * pp.p
+     omega_cap = dtheta / pp.env_dt if a.omega_sampling_cap else float("inf")
+     omega_hi = min(pp.omega_max, omega_cap)
++
++    # MHE observes the system only once per control interval, not once per RK4
++    # substep. Check its actual information sampling rate at the slowest spindle.
++    f_fast = float(np.max(pp.wn) / (2.0*np.pi))
++    f_sample_slowest = float(pp.omega_min / dtheta)
++    samples_per_cycle = f_sample_slowest / max(f_fast, 1e-30)
++    if samples_per_cycle < 4.0:
++        print(f"WARNING: MHE samples/cycle={samples_per_cycle:.3f} < 4 at minimum speed")
++        if scenario_plan is not None and not a.allow_undersampled_mhe:
++            raise ValueError("MHE undersampling in paired research experiment: "
++                             "a smaller dtheta-frac AND common finer environment step are required. "
++                             "Use --allow-undersampled-mhe only for labelled exploratory runs.")
++    if scenario_plan is not None and omega_hi < pp.omega_max * (1.0 - 1e-9) and not a.allow_restricted_mpc_speed:
++        raise ValueError("MPC effective speed range is narrower than PPO plant's action range. "
++                         "Use a common finer environment step and retrain PPO; "
++                         "--allow-restricted-mpc-speed is EXPLORATORY ONLY.")
+ 
+     print(f"Phase-domain pseudospectral NMPC + MHE")
+     print(f"  run budget: {a.max_env_steps} env steps"
+@@ -1878,6 +2016,10 @@
+           "(actual wall time depends on solved NLPs). Do not enlarge dtheta "
+           "without a separate modal-resolution test.")
+ 
++    if a.preflight_only:
++        env.close()
++        print("NMPC/MHE paired preflight PASS; no NLP or trajectory was run")
++        return 0
+     if a.verify_delay or a.verify_only:
+         verify_delay(pp)
+     if a.verify_force or a.verify_only:
+@@ -1897,6 +2039,18 @@
+     meta["obs_noise_std"] = float(env.unwrapped.obs_noise_std)
+     meta.update(controller="mpc", estimator="mhe-phase", reward_id=a.reward)
+     meta["mpc"] = {"framework": "do-mpc phase-domain pseudospectral",
++                   "effective_omega_max_rad_s": float(omega_hi),
++                   "limit_cutter_w": bool(a.limit_cutter_w),
++                   "hard_w_margin": float(a.hard_w_margin),
++                   "omega_rate_limit_rad_s2": float(a.omega_rate),
++                   "ap_rate_limit_mm_s": float(a.ap_rate),
++                   "safety_guard_enabled": bool(a.safety_guard),
++                   "controller_dtheta_rad": float(dtheta),
++                   "mhe_samples_per_fastest_cycle_at_min_rpm": float(samples_per_cycle),
++                   "undersampled_mhe_exploratory": bool(samples_per_cycle < 4.0),
++                   "omega_sampling_cap_enabled": bool(a.omega_sampling_cap),
++                   "mhe_sampling_bypass_requested": bool(a.allow_undersampled_mhe),
++                   "restricted_speed_bypass_requested": bool(a.allow_restricted_mpc_speed),
+                    "n_modes": pp.K, "n_delay": M, "mpc_horizon": a.mpc_horizon,
+                    "mhe_horizon": a.mhe_horizon, "dtheta_rad": a.dtheta_frac * pp.p,
+                    "w_limit": pp.w_limit,
+@@ -1929,7 +2083,30 @@
+         a.nlp_compile_dir = compiled_dir
+         for seed in a.seeds:
+             trajs = []
+-            for ep in range(a.n_episodes):
++            episodes = (sorted(scenario_plan[seed]) if scenario_plan is not None
++                        else list(range(a.n_episodes)))
++            for ep in episodes:
++                if scenario_plan is not None:
++                    rows = scenario_plan[seed][ep]
++                    mc_runs = []
++                    for case in rows:
++                        ro = {"y0": float(case["y_line_m"])}
++                        if not pp.control_ap:
++                            if case["ap_fixed_mm"] is None:
++                                raise ValueError("Finishing scenario manifest missing fixed axial depth")
++                            ro["ap"] = float(case["ap_fixed_mm"])
++                        actual_seed = int(case["reset_seed"])
++                        r = run_episode(env, pp, model, M, a, seed=actual_seed,
++                                        reset_options=ro, metadata=meta)
++                        r["mc_index"] = int(case["mc_index"])
++                        r["seed"] = actual_seed  # physical reset seed, not training seed
++                        r["episode"] = int(ep)
++                        mc_runs.append(r)
++                    trajs.append({"episode": int(ep), "seed": int(seed),
++                                  "metadata": meta, "runs": mc_runs, "n_mc": len(mc_runs),
++                                  "y_line_m": mc_runs[0]["y_line_m"],
++                                  "summary": mc_runs[0]["summary"]})
++                    continue
+                 ro: dict[str, Any] = {}
+                 if a.y0 is not None:
+                     ro["y0"] = float(np.clip(a.y0, 0.0, pp.L2))
+--- a/configs/base.yaml
++++ b/configs/base.yaml
+@@ -5,6 +5,7 @@
+ #   python scripts/experiment.py run --config configs/roughing.yaml
+ 
+ output_root: runs/ppo
++reward_id: productive   # string ID; reward below is a coefficient map
+ run_name: null
+ seeds: [0]
+ 
+@@ -46,7 +47,7 @@
+   randomize_y0: true
+ 
+ # ---------------------------------------------------------------------------
+-# Reward gains / weights (plate_rewards / train REWARD_KWARGS)
++# Reward gains / weights (propagated into trainer AND MPC)
+ # Mode files may override productivity_weight etc.
+ # ---------------------------------------------------------------------------
+ reward:
+@@ -109,3 +110,50 @@
+   n_mc: 5
+   prefer_final: false
+   overwrite: true
++
++# V4 phase-domain NMPC/MHE settings. These are method-specific controls,
++# NOT a claim of matched actuator dynamics with the unconstrained PPO policy.
++# Do not remove safety constraints merely to satisfy a comparison report.
++mpc:
++  model:
++    n_modes: 3
++    n_delay: null
++    delay_tol: 1.0e-6
++    dtheta_frac: 0.25
++    sharp: 0.0
++    n_quad: 2
++    chip_eps: 0.002
++    coll_deg: 2
++    coll_ni: 1
++    omega_sampling_cap: true
++  controller:
++    mpc_horizon: 8
++    vibration_weight: 1.0
++    prod_weight: 8.0
++    terminal_weight: 1.0
++    omega_rate: 20000.0
++    ap_rate: 20.0
++    mhe_history_policy: estimated
++  estimator:
++    mhe_horizon: 8
++    meas_w: 0.02
++    meas_wd: 0.05
++    proc_v: 0.05
++    proc_dF: 0.01
++    arr_eta: 0.001
++    arr_v: 0.1
++    arr_qh: 0.001
++    arr_dF: 0.1
++  safety:
++    hard_w_margin: 0.80
++    limit_cutter_w: true
++    safety_guard: false
++    safety_guard_margin: 0.75
++    safety_guard_gain: 1.0
++    guard_release_margin: 0.75
++    minimum_cut_depth: 0.0
++  solver:
++    max_iter: 200
++    max_wall_time_s: 4.0
++    compile_nlp: false
++    progress_every: 100
+--- a/configs/roughing.yaml
++++ b/configs/roughing.yaml
+@@ -3,7 +3,7 @@
+ extends: base.yaml
+ 
+ env_id: CustomODEPlate-v0
+-reward: productive
++reward_id: productive
+ 
+ # Optional local overrides (uncomment / edit as needed):
+ # plant:
+--- a/configs/finishing.yaml
++++ b/configs/finishing.yaml
+@@ -1,8 +1,11 @@
+ # Mode II: PPO controls spindle speed; axial depth randomized per episode.
+ extends: base.yaml
+ env_id: CustomODEPlateFinish-v0
+-reward: dense
++reward_id: dense
+ ap_max: 2.0
+ plant:
+   ap_max: 2.0
+-# Effective reward override is defined in base.yaml: reward_params_finishing.
++# The finishing policy controls speed only; depth is per-episode fixed.
++# Keep a physically meaningful finishing productivity coefficient.
++reward:
++  productivity_weight: 40.0
+--- a/scripts/experiment_contract.py
++++ b/scripts/experiment_contract.py
+@@ -0,0 +1,210 @@
++"""Strict config -> registered face-milling environment contract.
++
++This module has no training/solver imports.  Configuration mistakes fail before
++an expensive PPO or MPC run.  All output values use the plant's native units.
++"""
++from __future__ import annotations
++
++import math
++from typing import Any
++
++PLANT_KEYS = frozenset({
++    "N", "L1", "L2", "h", "E", "nu", "rho", "rho_type", "m_max", "n_max",
++    "mode_clamped_axis", "omega_min", "omega_max", "ap_min", "ap_max", "ae_min",
++    "ae_max", "ae_default", "control_ae", "control_ap", "randomize_ap", "ap_fixed",
++    "D_mm", "feed_per_tooth_mm", "gamma_L_deg", "gamma_r_deg", "gamma_a_deg",
++    "eta_c_deg", "Kt", "Kr", "Ka", "Kte", "Kre", "Kae", "milling_mode",
++    "use_process_damping", "Ksp", "mu", "VB", "lambda_L_deg",
++    "force_projection_mode", "sensor_points", "w_limit", "w_limit_grace_steps",
++    "w_obs_scale", "wdot_limit", "wdot_obs_scale", "eta_limit", "y_cutter",
++    "x0_cutter", "x_pass_end_tol", "y0_min", "y0_max",
++    "modal_damping_ratio", "initial_eta_std", "initial_etad_std",
++})
++NOISE_KEYS = frozenset({
++    "dynamics_uncertainty_std", "process_noise_std", "obs_noise_std",
++    "initial_eta_std", "initial_etad_std", "randomize_y0",
++})
++REWARD_KEYS = frozenset({
++    "w_weight", "wdot_weight", "w_scale", "wdot_scale", "action_weight",
++    "negative_ap_weight", "ap_action_weight", "alive_bonus", "require_physical_info",
++    "w_clip", "wdot_clip", "ap_productive_target", "include_ae_in_productivity",
++    "productivity_weight", "omega_cost_weight", "termination_penalty",
++    "truncation_penalty", "pass_completion_bonus", "failure_progress_penalty_weight",
++    "productivity_gate_enabled", "productivity_w_gate", "productivity_wdot_gate",
++    "productivity_wdot_gate_weight", "productivity_gate_power", "productivity_gate_min",
++    "running_reward_scale",
++})
++
++
++def _mapping(cfg: dict[str, Any], key: str) -> dict[str, Any]:
++    val = cfg.get(key, {})
++    if not isinstance(val, dict):
++        raise ValueError(f"Config section '{key}' must be a mapping, not {type(val).__name__}.")
++    return dict(val)
++
++
++def _finite_positive(value: Any, name: str, *, zero_ok: bool = False) -> None:
++    if isinstance(value, bool) or not isinstance(value, (int, float)):
++        raise ValueError(f"{name} must be a finite numeric value")
++    x = float(value)
++    if not math.isfinite(x) or (x < 0 if zero_ok else x <= 0):
++        raise ValueError(f"{name} must be finite and {'nonnegative' if zero_ok else 'positive'}")
++
++
++def resolve_env_options(cfg: dict[str, Any]) -> dict[str, Any]:
++    """Return additional environment kwargs from YAML, never trainer flags.
++
++    Dynamics disturbance/randomization remain explicit trainer CLI parameters;
++    caller uses resolve_noise_flags() to set those separately.  Unknown or
++    contradictory fields fail rather than being silently ignored.
++    """
++    plant = _mapping(cfg, "plant")
++    noise = _mapping(cfg, "noise")
++    reward = _mapping(cfg, "reward")
++    for name, values, allowed in (
++        ("plant", plant, PLANT_KEYS | {"rpm_min", "rpm_max"}),
++        ("noise", noise, NOISE_KEYS),
++        ("reward", reward, REWARD_KEYS),
++    ):
++        extra = set(values) - allowed
++        if extra:
++            raise ValueError(f"Unknown {name} config setting(s): {sorted(extra)}")
++
++    result = dict(plant)
++    for short, long_name in (("rpm_min", "omega_min"), ("rpm_max", "omega_max")):
++        if short in result:
++            if long_name in result:
++                raise ValueError(f"Use either {short} or {long_name}, not both")
++            _finite_positive(result.pop(short), "plant." + short)
++            result[long_name] = float(plant[short]) * (2 * math.pi / 60)
++    if result.get("omega_max") is not None and result.get("omega_min") is not None:
++        if result["omega_max"] <= result["omega_min"]:
++            raise ValueError("plant rpm_max/omega_max must exceed minimum")
++    for name in ("process_noise_std", "obs_noise_std", "initial_eta_std", "initial_etad_std"):
++        if name in noise:
++            if name in result and result[name] != noise[name]:
++                raise ValueError(f"Conflicting plant.{name} and noise.{name}")
++            result[name] = noise[name]
++            _finite_positive(result[name], "noise." + name, zero_ok=True)
++    if "dynamics_uncertainty_std" in noise:
++        _finite_positive(noise["dynamics_uncertainty_std"], "noise.dynamics_uncertainty_std", zero_ok=True)
++    if "randomize_y0" in noise and not isinstance(noise["randomize_y0"], bool):
++        raise ValueError("noise.randomize_y0 must be a YAML boolean")
++    for key in ("w_limit", "w_obs_scale", "wdot_obs_scale", "feed_per_tooth_mm"):
++        if key in result:
++            _finite_positive(result[key], "plant." + key)
++    for key in ("ap_min", "ap_max", "ae_default", "modal_damping_ratio"):
++        if key in result:
++            _finite_positive(result[key], "plant." + key, zero_ok=True)
++    if "ap_max" in result and "ap_min" in result and result["ap_max"] <= result["ap_min"]:
++        raise ValueError("plant.ap_max must exceed plant.ap_min")
++    if "control_ae" in result and bool(result["control_ae"]):
++        raise ValueError("Current NMPC V4 cannot control radial immersion; control_ae must be false")
++    result.update(reward)
++    return result
++
++
++def resolve_noise_flags(cfg: dict[str, Any]) -> dict[str, Any]:
++    noise = _mapping(cfg, "noise")
++    return {key: noise[key] for key in ("dynamics_uncertainty_std", "randomize_y0") if key in noise}
++
++
++# NMPC/MHE parameters are intentionally independent of the PPO optimizer.
++# Values are handed to the active V4 CLI without changing its mathematics.
++MPC_SECTION_KEYS = {
++    "model": {
++        "n_modes", "n_delay", "delay_tol", "dtheta_frac", "sharp", "n_quad",
++        "chip_eps", "coll_deg", "coll_ni", "omega_sampling_cap",
++    },
++    "controller": {
++        "mpc_horizon", "vibration_weight", "prod_weight", "terminal_weight",
++        "omega_rate", "ap_rate", "mhe_history_policy",
++    },
++    "estimator": {
++        "mhe_horizon", "meas_w", "meas_wd", "proc_v", "proc_dF",
++        "arr_eta", "arr_v", "arr_qh", "arr_dF",
++    },
++    "safety": {
++        "hard_w_margin", "limit_cutter_w", "safety_guard", "safety_guard_margin",
++        "safety_guard_gain", "guard_release_margin", "minimum_cut_depth",
++    },
++    "solver": {"max_iter", "max_wall_time_s", "progress_every", "compile_nlp"},
++}
++MPC_BOOL_KEYS = frozenset({"omega_sampling_cap", "limit_cutter_w", "safety_guard", "compile_nlp"})
++MPC_CHOICES = {"mhe_history_policy": {"estimated", "pinv", "modal-history"}}
++MPC_INT_KEYS = frozenset({
++    "n_modes", "n_delay", "n_quad", "coll_deg", "coll_ni", "mpc_horizon",
++    "mhe_horizon", "max_iter", "progress_every",
++})
++MPC_NONNEG_KEYS = frozenset({
++    "sharp", "vibration_weight", "prod_weight", "terminal_weight", "minimum_cut_depth",
++    "safety_guard_gain", "progress_every",
++})
++MPC_FINITE_POS_KEYS = frozenset({
++    "delay_tol", "dtheta_frac", "chip_eps", "omega_rate", "ap_rate", "hard_w_margin",
++    "meas_w", "meas_wd", "proc_v", "proc_dF", "arr_eta", "arr_v", "arr_qh", "arr_dF",
++    "max_wall_time_s", "safety_guard_margin",
++})
++
++
++def resolve_mpc_config_argv(config: dict[str, Any] | None) -> list[str]:
++    """Strictly validate and forward selected active V4 parameters from YAML."""
++    if config is None:
++        return []
++    if not isinstance(config, dict):
++        raise ValueError("mpc configuration must be a mapping")
++    unknown = set(config) - set(MPC_SECTION_KEYS)
++    if unknown:
++        raise ValueError(f"Unknown mpc section(s): {sorted(unknown)}")
++    args: list[str] = []
++    for section, keys in MPC_SECTION_KEYS.items():
++        values = config.get(section, {})
++        if not isinstance(values, dict):
++            raise ValueError(f"mpc.{section} must be a mapping")
++        extra = set(values) - keys
++        if extra:
++            raise ValueError(f"Unknown mpc.{section} setting(s): {sorted(extra)}")
++        for name, value in values.items():
++            if value is None:
++                continue  # preserve V4 automatic sizing (e.g. n_delay=None)
++            flag = "--" + name.replace("_", "-")
++            if name in MPC_BOOL_KEYS:
++                if not isinstance(value, bool):
++                    raise ValueError(f"mpc.{section}.{name} must be boolean")
++                args.append(flag if value else "--no-" + name.replace("_", "-"))
++                continue
++            if name in MPC_CHOICES:
++                if value not in MPC_CHOICES[name]:
++                    raise ValueError(f"Invalid mpc.{section}.{name}: {value!r}")
++            elif name in MPC_INT_KEYS:
++                if isinstance(value, bool) or not isinstance(value, int) or value < (0 if name == "progress_every" else 1):
++                    raise ValueError(f"mpc.{section}.{name} must be a valid integer")
++            else:
++                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
++                    raise ValueError(f"mpc.{section}.{name} must be a finite number")
++                if name in MPC_NONNEG_KEYS and float(value) < 0:
++                    raise ValueError(f"mpc.{section}.{name} must be nonnegative")
++                if name in MPC_FINITE_POS_KEYS and float(value) <= 0:
++                    raise ValueError(f"mpc.{section}.{name} must be positive")
++                if name in {"hard_w_margin", "safety_guard_margin", "guard_release_margin"} and float(value) > 1:
++                    raise ValueError(f"mpc.{section}.{name} cannot exceed 1")
++            args.extend((flag, str(value)))
++    return args
++
++
++MPC_PROTECTED_FLAGS = frozenset({
++    "--env-id", "--reward", "--out-dir", "--seeds", "--n-episodes",
++    "--dt", "--n-substeps", "--max-env-steps", "--max-episode-steps",
++    "--randomize-y0", "--no-randomize-y0", "--dynamics-uncertainty-std",
++    "--plant-override", "--scenario-manifest", "--reset-seed-offset", "--y0", "--ap",
++})
++
++
++def validate_mpc_passthrough_args(extra: list[str]) -> None:
++    """Prevent '--extra' from replacing authoritative pairing/plant settings."""
++    for item in extra:
++        if not item.startswith("--"):
++            continue
++        flag = item.split("=", 1)[0]
++        if flag in MPC_PROTECTED_FLAGS:
++            raise ValueError(f"Cannot override paired simulation parameter {flag} via --extra")
+--- a/scripts/compare_mpc_rl.py
++++ b/scripts/compare_mpc_rl.py
+@@ -1,345 +1,531 @@
+-"""Research-oriented RL / MPC face-milling comparison.
+-
+-This script never equates raw sums of per-environment-step rewards to economic
+-performance. Both records must correspond to comparable physical scenarios.
+-Run with --allow-mismatch for exploratory (explicitly non-comparable) plots.
++"""Strict paired evaluation of PPO vs phase-domain NMPC+MHE.
++
++Scientific contract:
++* An outer scenario is the unit of scenario-level inference. MC replicas are
++  repeated stochastic realizations within the same scenario.
++* Compare reset seed, sampled y/ap, initial modal state, physical plant metadata,
++  and the MPC effective actuation range. Never call seed equality alone pairing.
++* Metrics are taken from full-environment-step *summaries*, not decimated JSON
++  plotting trajectories. Missing full-resolution summaries are an ERROR.
++* Reward sums are not used to rank physically different control objectives.
+ """
+ from __future__ import annotations
+ 
+ import argparse
++import csv
+ import json
+ import math
++from collections import defaultdict
+ from pathlib import Path
+ from typing import Any
+ 
+-import matplotlib
+-matplotlib.use('Agg')
+-import matplotlib.pyplot as plt
+ import numpy as np
+ 
+-PASS_REASONS = {'pass_completed', 'pass_completed_90percent'}
++PASS_REASONS = {"pass_completed", "pass_completed_90percent"}
+ META_KEYS = (
+-    'env_id', 'dt', 'n_substeps', 'step_dt', 'w_limit_m',
+-    'sensor_points_m', 'L1_m', 'L2_m', 'h_m', 'E_Pa', 'nu',
+-    'rho_areal_kg_m2', 'modal_damping_ratio', 'n_teeth',
+-    'feed_per_tooth_mm', 'ae_default_mm', 'D_mm',
+-    'gamma_L_deg', 'gamma_r_deg', 'gamma_a_deg',
+-    'Kt_N_mm2', 'Kr_N_mm2', 'Ka_N_mm2',
+-    'Kte_N_mm', 'Kre_N_mm', 'Kae_N_mm',
+-    'mode_clamped_axis', 'milling_mode', 'use_process_damping',
+-    'force_projection_mode', 'dynamics_uncertainty_std',
+-    'physical_action_low', 'physical_action_high',
+-    'initial_eta_std', 'initial_etad_std', 'process_noise_std', 'obs_noise_std',
++    "env_id", "dt", "n_substeps", "step_dt", "w_limit_m", "sensor_points_m",
++    "L1_m", "L2_m", "h_m", "E_Pa", "nu", "rho_areal_kg_m2",
++    "modal_damping_ratio", "n_teeth", "feed_per_tooth_mm", "ae_default_mm",
++    "D_mm", "gamma_L_deg", "gamma_r_deg", "gamma_a_deg", "Kt_N_mm2",
++    "Kr_N_mm2", "Ka_N_mm2", "Kte_N_mm", "Kre_N_mm", "Kae_N_mm",
++    "mode_clamped_axis", "milling_mode", "use_process_damping",
++    "force_projection_mode", "dynamics_uncertainty_std", "physical_action_low",
++    "physical_action_high", "initial_eta_std", "initial_etad_std",
++    "process_noise_std", "obs_noise_std",
+ )
+-
+-
+-def _numeric(v):
++# All scalar metrics must come from a full-physics-step summary. Never infer
++# unobserved transient maxima from every-Nth plotting samples.
++SCALARS = (
++    "duration_s", "rms_w_m", "max_abs_w_m", "rms_force_N", "peak_force_N",
++    "nominal_removed_volume_mm3", "mean_nominal_mrr_mm3_s",
++    "spindle_speed_total_variation_rpm", "depth_total_variation_mm",
++    "final_feed_progress", "pass_completed",
++)
++
++
++def _numeric(x: Any) -> float:
++    if x is None or isinstance(x, bool):
++        return float("nan")
+     try:
+-        x = float(v)
+-        return x if math.isfinite(x) else math.nan
+-    except (TypeError, ValueError):
+-        return math.nan
+-
+-
+-def _same(a, b) -> bool:
++        out = float(x)
++        return out if math.isfinite(out) else float("nan")
++    except (ValueError, TypeError):
++        return float("nan")
++
++
++def _same(a: Any, b: Any) -> bool:
+     try:
+-        x, y = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
+-        if x.shape == y.shape and x.size and np.all(np.isfinite(x)) and np.all(np.isfinite(y)):
+-            return bool(np.allclose(x, y, rtol=1e-9, atol=1e-12))
+-    except (TypeError, ValueError):
++        aa, bb = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
++        if aa.shape == bb.shape and aa.size and np.isfinite(aa).all() and np.isfinite(bb).all():
++            return bool(np.allclose(aa, bb, rtol=1e-9, atol=1e-12))
++    except (ValueError, TypeError):
+         pass
+     return a == b
+ 
+ 
+-def _primary(ep):
+-    runs = ep.get('runs')
++def _primary(ep: dict) -> dict:
++    runs = ep.get("runs")
+     return runs[0] if isinstance(runs, list) and runs else ep
+ 
+ 
+-def _load(directory: Path) -> dict[int, list[dict]]:
+-    files = {}
+-    for p in sorted(directory.glob('trajectories_seed*.json')):
++def _runs(ep: dict) -> dict[int, dict]:
++    runs = ep.get("runs")
++    if not isinstance(runs, list):
++        runs = [ep]
++    out: dict[int, dict] = {}
++    for i, run in enumerate(runs):
++        mc = int(run.get("mc_index", i))
++        if mc in out:
++            raise ValueError(f"Duplicate mc_index={mc}")
++        out[mc] = run
++    if not out:
++        raise ValueError("Empty scenario runs list")
++    if sorted(out) != list(range(len(out))):
++        raise ValueError(f"Missing or noncontiguous MC replicas: {sorted(out)}")
++    return out
++
++
++def _episodes(p: Path) -> dict[int, dict[int, dict]]:
++    if not p.is_dir():
++        raise FileNotFoundError(p)
++    output: dict[int, dict[int, dict]] = {}
++    for f in sorted(p.glob("trajectories_seed*.json")):
+         try:
+-            seed = int(p.stem.removeprefix('trajectories_seed'))
++            seed = int(f.stem.removeprefix("trajectories_seed"))
+         except ValueError:
+             continue
+-        data = json.loads(p.read_text(encoding='utf-8'))
+-        if isinstance(data, dict):
+-            data = [data]
+-        if not isinstance(data, list):
+-            raise ValueError(f'{p}: expected list of episode objects')
+-        files[seed] = data
+-    return files
+-
+-
+-def _series(a, key, n=None):
+-    arr = np.asarray(a, dtype=float)
+-    if arr.ndim > 1:
+-        raise ValueError(f'{key}: expected 1-dimensional signal')
+-    if n is None or len(arr) == n:
+-        return arr
+-    out = np.full(n, np.nan)
+-    out[:min(n, len(arr))] = arr[:min(n, len(arr))]
++        val = json.loads(f.read_text(encoding="utf-8"))
++        if isinstance(val, dict):
++            val = [val]
++        if not isinstance(val, list):
++            raise ValueError(f"{f} must contain an episode list")
++        output[seed] = {}
++        for i, ep in enumerate(val):
++            eidx = int(ep.get("episode", i))
++            if eidx in output[seed]:
++                raise ValueError(f"{f}: duplicate episode {eidx}")
++            output[seed][eidx] = ep
++        if sorted(output[seed]) != list(range(len(output[seed]))):
++            raise ValueError(f"{f}: scenarios missing or noncontiguous: {sorted(output[seed])}")
++    return output
++
++
++def _meta(episode: dict, run: dict) -> dict:
++    return run.get("metadata") or episode.get("metadata") or {}
++
++
++def _scenario(episode: dict, run: dict, meta: dict) -> dict:
++    reset = run.get("reset_info") or {}
++    opts = run.get("reset_options") or {}
++    reward_id = meta.get("reward_id")
++    return {
++        "milling_line_y_m": run.get("y_line_m", reset.get("y_cutter", episode.get("y_line_m"))),
++        "reset_seed": run.get("scenario_seed", run.get("seed")),
++        "ap_fixed_mm": reset.get("ap_fixed_mm", opts.get("ap", run.get("ap_fixed_mm", run.get("ap_mm")))),
++        "initial_modal_state": reset.get("x_modal"),
++        "reward_id": reward_id,
++    }
++
++
++def compare_scenarios(rl_episode: dict, mpc_episode: dict,
++                      rl_run: dict | None = None, mpc_run: dict | None = None) -> dict:
++    er = rl_run or _primary(rl_episode)
++    em = mpc_run or _primary(mpc_episode)
++    rmeta, mmeta = _meta(rl_episode, er), _meta(mpc_episode, em)
++    rs, ms = _scenario(rl_episode, er, rmeta), _scenario(mpc_episode, em, mmeta)
++    differences: list[dict] = []
++    unknown: list[str] = []
++
++    def check(field: str, rv: Any, mv: Any, *, required: bool = True) -> None:
++        if rv is None or mv is None:
++            if required:
++                unknown.append(field)
++            return
++        if not _same(rv, mv):
++            differences.append({"field": field, "rl": rv, "mpc": mv})
++
++    for key in META_KEYS:
++        check("metadata." + key, rmeta.get(key), mmeta.get(key))
++    check("reset_seed", rs["reset_seed"], ms["reset_seed"])
++    check("milling_line_y_m", rs["milling_line_y_m"], ms["milling_line_y_m"])
++    finishing = rmeta.get("env_id") == "CustomODEPlateFinish-v0"
++    if finishing:
++        check("ap_fixed_mm", rs["ap_fixed_mm"], ms["ap_fixed_mm"])
++    # When the reset state is saved on both systems it must agree. The baseline
++    # reset() records x_modal in info; absent legacy fields cannot certify identity.
++    check("initial_modal_state", rs["initial_modal_state"], ms["initial_modal_state"])
++    # Comparing physically matched scenarios does not require the *rewards* to
++    # be identical, but record any different objective for interpretation.
++    objective_match = (rs["reward_id"] == ms["reward_id"])
++    if not objective_match:
++        differences.append({"field": "reward_id", "rl": rs["reward_id"], "mpc": ms["reward_id"]})
++    mpc_config = mmeta.get("mpc", {}) or {}
++    cap = _numeric(mpc_config.get("effective_omega_max_rad_s"))
++    hi = mmeta.get("physical_action_high", [])
++    if math.isfinite(cap) and isinstance(hi, (tuple, list)) and hi:
++        max_plant = _numeric(hi[0])
++        if math.isfinite(max_plant) and cap < max_plant - 1e-7:
++            differences.append({"field": "mpc_effective_omega_max_rad_s", "rl": max_plant, "mpc": cap})
++    elif "effective_omega_max_rad_s" not in mpc_config:
++        unknown.append("mpc.effective_omega_max_rad_s")
++    # Sampling/authority bypasses are exploratory only and cannot certify a
++    # rigorous paired experiment, even when the nominal physical bounds match.
++    for flag in ("undersampled_mhe_exploratory", "mhe_sampling_bypass_requested",
++                 "restricted_speed_bypass_requested"):
++        val = mpc_config.get(flag)
++        if val is None:
++            unknown.append("mpc." + flag)
++        elif bool(val):
++            differences.append({"field": "mpc." + flag, "rl": False, "mpc": val})
++    if mpc_config.get("omega_sampling_cap_enabled") is not True:
++        differences.append({"field": "mpc.omega_sampling_cap_enabled",
++                            "rl": True, "mpc": mpc_config.get("omega_sampling_cap_enabled")})
++    # This audit compares algorithms under the same physical ACTION AUTHORITY.
++    # An MPC-specific cutter constraint, tighter displacement margin, or
++    # restrictive sampled-command slew limit changes the admissible controls.
++    for flag, expected in (("limit_cutter_w", False), ("safety_guard_enabled", False)):
++        val = mpc_config.get(flag)
++        if val is None:
++            unknown.append("mpc." + flag)
++        elif bool(val) != expected:
++            differences.append({"field": "mpc." + flag, "rl": expected, "mpc": val})
++    margin = _numeric(mpc_config.get("hard_w_margin"))
++    if not math.isfinite(margin):
++        unknown.append("mpc.hard_w_margin")
++    elif not math.isclose(margin, 1.0, rel_tol=0, abs_tol=1e-10):
++        differences.append({"field": "mpc.hard_w_margin", "rl": 1.0, "mpc": margin})
++    bounds_lo = mmeta.get("physical_action_low")
++    bounds_hi = mmeta.get("physical_action_high")
++    dtheta = _numeric(mpc_config.get("controller_dtheta_rad"))
++    cap_use = cap if math.isfinite(cap) else float("nan")
++    if not (isinstance(bounds_lo, (list, tuple)) and isinstance(bounds_hi, (list, tuple))
++            and len(bounds_lo) >= 2 and len(bounds_hi) >= 2 and math.isfinite(cap_use)
++            and math.isfinite(dtheta) and dtheta > 0):
++        unknown.append("mpc.slew_authority_audit")
++    else:
++        min_ctrl_dt = dtheta / cap_use
++        for field, low, high, rate_field in (
++            ("omega", float(bounds_lo[0]), float(bounds_hi[0]), "omega_rate_limit_rad_s2"),
++            ("ap", float(bounds_lo[1]), float(bounds_hi[1]), "ap_rate_limit_mm_s"),
++        ):
++            rate = _numeric(mpc_config.get(rate_field))
++            if not math.isfinite(rate):
++                unknown.append("mpc." + rate_field)
++            elif rate * min_ctrl_dt + 1e-9 < high - low:
++                differences.append({"field": "mpc." + rate_field,
++                                    "rl": "nonbinding across physical action span",
++                                    "mpc": rate})
++    # Controller rate/guard/cutter constraints are part of each controller's
++    # DESIGN. They must be equal for an algorithm-only benchmark, but may differ
++    # in an explicitly declared 'as-designed' controller-system comparison.
++    # This never excuses an invalid solver sampling mode or mismatched plant.
++    def is_controller_constraint(field: str) -> bool:
++        return field in {
++            "mpc_effective_omega_max_rad_s", "mpc.limit_cutter_w",
++            "mpc.safety_guard_enabled", "mpc.hard_w_margin",
++            "mpc.omega_rate_limit_rad_s2", "mpc.ap_rate_limit_mm_s",
++        }
++    numerical_fields = {
++        "mpc.undersampled_mhe_exploratory", "mpc.mhe_sampling_bypass_requested",
++        "mpc.restricted_speed_bypass_requested", "mpc.omega_sampling_cap_enabled",
++    }
++    physical_differences = [d for d in differences
++                            if not is_controller_constraint(d["field"])
++                            and d["field"] not in numerical_fields]
++    physical_unknown = [u for u in unknown
++                        if not is_controller_constraint(u) and u not in numerical_fields]
++    numerical_valid = not any(d["field"] in numerical_fields for d in differences) and not any(
++        u in numerical_fields for u in unknown)
++    physical_conditions_matched = not physical_differences and not physical_unknown
++    controller_constraints_equal = not any(is_controller_constraint(d["field"]) for d in differences) and not any(
++        is_controller_constraint(u) for u in unknown)
++    return {
++        "comparable": physical_conditions_matched and numerical_valid and controller_constraints_equal,
++        "physical_conditions_matched": physical_conditions_matched,
++        "numerical_checks_passed": numerical_valid,
++        "controller_constraints_equal": controller_constraints_equal,
++        "mismatches": differences,
++        "unknown_metadata": unknown,
++        "rl_scenario": rs,
++        "mpc_scenario": ms,
++        "note": "Matched reset conditions do not prove identical disturbance paths if RNG consumption differs.",
++    }
++
++
++def _full_step_metrics(run: dict, meta: dict) -> dict[str, Any]:
++    summary = run.get("summary") or {}
++    required = (
++        "rms_w_m", "max_abs_w_m", "rms_force_N", "peak_force_N",
++        "duration_s", "nominal_removed_volume_mm3", "mean_nominal_mrr_mm3_s",
++        "spindle_speed_total_variation_rpm", "final_feed_progress", "pass_completed",
++    )
++    if meta.get("env_id") != "CustomODEPlateFinish-v0":
++        required += ("depth_total_variation_mm",)
++    # Explicitly refuse to extrapolate full-step physics from a stored every-Nth
++    # trajectory. The updated evaluator / MPC supplies validated summaries.
++    for name in required:
++        if name not in summary or summary[name] is None:
++            raise ValueError(f"Missing full-resolution summary.{name}; rerun with the patched evaluator")
++    data = {}
++    for key in SCALARS:
++        v = summary.get(key)
++        if key == "pass_completed":
++            data[key] = bool(v)
++        elif key == "depth_total_variation_mm" and meta.get("env_id") == "CustomODEPlateFinish-v0":
++            data[key] = None  # fixed process parameter, not a control action
++        elif v is None:
++            data[key] = None
++        else:
++            n = _numeric(v)
++            if not math.isfinite(n):
++                raise ValueError(f"Non-finite full-resolution summary.{key}")
++            data[key] = n
++    data["termination_reason"] = run.get("termination_reason", summary.get("termination_reason"))
++    data["controller"] = run.get("controller", meta.get("controller"))
++    return data
++
++
++def _clean(x: Any) -> Any:
++    if isinstance(x, dict):
++        return {str(k): _clean(v) for k, v in x.items()}
++    if isinstance(x, (tuple, list)):
++        return [_clean(v) for v in x]
++    if isinstance(x, np.generic):
++        return _clean(x.item())
++    if isinstance(x, float) and not math.isfinite(x):
++        return None
++    return x
++
++
++def _write_csv(path: Path, rows: list[dict]) -> None:
++    if not rows:
++        return
++    fields = list(dict.fromkeys(key for row in rows for key in row))
++    with path.open("w", newline="", encoding="utf-8") as file:
++        writer = csv.DictWriter(file, fieldnames=fields)
++        writer.writeheader()
++        writer.writerows(_clean(rows))
++
++
++def _summarize(rows: list[dict]) -> list[dict]:
++    groups = defaultdict(list)
++    for row in rows:
++        groups[(row["training_seed"], row["episode"])].append(row)
++    out = []
++    for (seed, ep), items in sorted(groups.items()):
++        entry = {"training_seed": seed, "episode": ep, "n_mc": len(items)}
++        for name in SCALARS:
++            for ctrl in ("rl", "mpc"):
++                vals = [row.get(f"{ctrl}_{name}") for row in items]
++                nums = np.asarray([float(v) for v in vals if v is not None], dtype=float)
++                entry[f"{ctrl}_{name}_mean"] = float(np.mean(nums)) if nums.size else None
++                entry[f"{ctrl}_{name}_sd"] = float(np.std(nums, ddof=1)) if nums.size > 1 else None
++            differences = [row.get(f"delta_mpc_minus_rl_{name}") for row in items]
++            nums = np.asarray([float(v) for v in differences if v is not None], dtype=float)
++            entry[f"delta_{name}_mean"] = float(np.mean(nums)) if nums.size else None
++            entry[f"delta_{name}_sd"] = float(np.std(nums, ddof=1)) if nums.size > 1 else None
++        out.append(entry)
+     return out
+ 
+ 
+-def _get_times(ep):
+-    t = _series(ep.get('times', []), 'times')
+-    if len(t) and (not np.all(np.isfinite(t)) or np.any(np.diff(t) <= 0) or t[0] <= 0):
+-        raise ValueError('times must be finite, strictly increasing, and positive')
+-    return t
+-
+-
+-def _get_physical_actions(ep, t, key):
+-    n = len(t)
+-    raw = np.asarray(ep.get('physical_actions', []), dtype=float)
+-    if raw.ndim == 2 and raw.shape[0] == n and raw.shape[1] >= 2:
+-        return raw
+-    # Legacy diagnostics use samples at the environment rather than controller rate.
+-    process = ep.get('process', {}) or {}
+-    omega = _series(process.get('omega_rad_s', []), 'omega_rad_s', n)
+-    if not np.any(np.isfinite(omega)):
+-        omega = _series(process.get('omega_rpm', []), 'omega_rpm', n)*2*np.pi/60
+-    ap = _series(process.get('ap_mm', []), 'ap_mm', n)
+-    if len(omega) != n or len(ap) != n or not (np.all(np.isfinite(omega)) and np.all(np.isfinite(ap))):
+-        raise ValueError(f'{key}: no complete per-step physical actions')
+-    return np.column_stack((omega, ap))
+-
+-
+-def _feed(ep, metadata, n):
+-    pr = ep.get('process', {}) or {}
+-    out = _series(pr.get('feed_progress', []), 'feed_progress', n)
+-    L1 = _numeric(metadata.get('L1_m', 1.0))
+-    # Position fallback works for terminal steps for which plant.termination returns early.
+-    cutter_x = _series(pr.get('cutter_x', []), 'cutter_x', n)
+-    obs = np.asarray(ep.get('observations', []), dtype=float)
+-    xnorm = (obs[:, -2] if obs.ndim == 2 and obs.shape[0] == n and obs.shape[1] >= 2 else np.full(n, np.nan))
+-    if np.isfinite(L1) and L1 > 0:
+-        inferred = np.where(np.isfinite(cutter_x), 1-cutter_x/L1, 1-xnorm)
+-        out = np.where(np.isfinite(out), out, inferred)
+-    return out
+-
+-
+-def _metrics(ep, metadata):
+-    ep = _primary(ep)
+-    t = _get_times(ep)
+-    n = len(t)
+-    if not n:
+-        raise ValueError('no samples')
+-    dt = np.diff(np.concatenate(([0.0], t)))
+-    w = np.asarray(ep.get('w_sensor', []), dtype=float)
+-    if w.ndim != 2 or w.shape[0] != n or not np.all(np.isfinite(w)):
+-        raise ValueError('no complete w_sensor data')
+-    wpeak = np.max(np.abs(w), axis=1)
+-    actions = _get_physical_actions(ep, t, 'actions')
+-    omega, ap = actions[:, 0], actions[:, 1]
+-    if not np.all(np.isfinite(actions)):
+-        raise ValueError('non-finite physical actions')
+-    feed = _feed(ep, metadata, n)
+-    ft = _numeric(metadata.get('feed_per_tooth_mm'))
+-    N = _numeric(metadata.get('n_teeth'))
+-    ae = _numeric(metadata.get('ae_default_mm'))
+-    if (ep.get('process') or {}).get('ae_mm'):
+-        ae_series = _series(ep['process']['ae_mm'], 'ae_mm', n)
+-        ae_series = np.where(np.isfinite(ae_series), ae_series, ae)
++def _plot_examples(rl: dict, mpc: dict, out: Path, title: str) -> None:
++    import matplotlib
++    matplotlib.use("Agg")
++    import matplotlib.pyplot as plt
++
++    def get(run, key):
++        times = np.asarray(run.get("times", []), dtype=float).reshape(-1)
++        if key == "maxw":
++            w = np.asarray(run.get("w_sensor", []), dtype=float)
++            data = np.max(np.abs(w), axis=1) * 1e6 if w.ndim == 2 else np.asarray([])
++        elif key == "omega":
++            a = np.asarray(run.get("physical_actions", []), dtype=float)
++            data = a[:, 0] * 60/(2*np.pi) if a.ndim == 2 and a.shape[1] >= 2 else np.asarray([])
++        elif key == "ap":
++            a = np.asarray(run.get("physical_actions", []), dtype=float)
++            data = a[:, 1] if a.ndim == 2 and a.shape[1] >= 2 else np.asarray([])
++        else:
++            data = np.asarray((run.get("process") or {}).get(key, []), dtype=float)
++        if len(data) != len(times):
++            return np.asarray([]), np.asarray([])
++        stride = max(1, math.ceil(len(times) / 25000))  # display ONLY, never statistics
++        return times[::stride], data[::stride]
++
++    specs = (("maxw", "Max |sensor displacement| [µm]"),
++             ("omega", "Spindle speed [rpm]"), ("ap", "Axial depth [mm]"),
++             ("Fz_N", "Axial force [N]"), ("feed_progress", "Feed progress"),
++             ("F_mag_N", "Force magnitude [N]"))
++    fig, axes = plt.subplots(3, 2, figsize=(12.5, 9.5))
++    for ax, (key, label) in zip(axes.ravel(), specs):
++        for name, run, style in (("PPO", rl, "-"), ("NMPC+MHE", mpc, "--")):
++            x, y = get(run, key)
++            if x.size:
++                ax.plot(x, y, style, label=name, lw=0.9)
++        ax.set(xlabel="Physical time [s]", ylabel=label)
++        ax.grid(alpha=0.2)
++    axes[0, 0].legend()
++    fig.suptitle(title + " (representative MC replica; all MCs in CSV)")
++    fig.tight_layout()
++    fig.savefig(out, dpi=200)
++    fig.savefig(out.with_suffix(".pdf"))
++    plt.close(fig)
++
++
++def _plot_paired_summary(rows: list[dict], out: Path) -> None:
++    import matplotlib
++    matplotlib.use("Agg")
++    import matplotlib.pyplot as plt
++    specs = (("rms_w_m", 1e6, "RMS displacement [µm]"),
++             ("max_abs_w_m", 1e6, "Peak displacement [µm]"),
++             ("nominal_removed_volume_mm3", 1, "Nominal removed volume [mm³]"),
++             ("final_feed_progress", 100, "Final feed progress [%]"))
++    fig, axes = plt.subplots(2, 2, figsize=(11, 7.5))
++    for ax, (metric, factor, label) in zip(axes.ravel(), specs):
++        for i, row in enumerate(rows):
++            a = row.get("rl_" + metric + "_mean")
++            b = row.get("mpc_" + metric + "_mean")
++            if a is None or b is None:
++                continue
++            ax.plot([0, 1], [a*factor, b*factor], "-o", lw=0.8, markersize=3, alpha=.55)
++        ax.set_xticks([0, 1], ["PPO", "NMPC+MHE"])
++        ax.set_ylabel(label)
++        ax.grid(alpha=.25)
++    fig.suptitle("Paired scenario means (each line = one scenario, MC-averaged)")
++    fig.tight_layout()
++    fig.savefig(out, dpi=200)
++    fig.savefig(out.with_suffix(".pdf"))
++    plt.close(fig)
++
++
++def main(argv: list[str] | None = None) -> int:
++    p = argparse.ArgumentParser(description=__doc__)
++    p.add_argument("--run-dir")
++    p.add_argument("--rl-dir")
++    p.add_argument("--mpc-dir")
++    p.add_argument("--out-dir")
++    p.add_argument("--seeds", nargs="*", type=int)
++    p.add_argument("--strict", dest="strict", action="store_true", default=True)
++    p.add_argument("--allow-mismatch", dest="strict", action="store_false")
++    p.add_argument("--study-design", choices=("equal-authority", "as-designed"),
++                   default="equal-authority", help="Strict equal-authority algorithm benchmark (default) or explicitly declared as-designed controller-system comparison")
++    args = p.parse_args(argv)
++    root = Path(args.run_dir).resolve() if args.run_dir else None
++    rl_path = Path(args.rl_dir) if args.rl_dir else (root / "evaluation" if root else Path("eval_trajectories"))
++    mpc_path = Path(args.mpc_dir) if args.mpc_dir else (root / "mpc" if root else Path("mpc_phase_trajectories"))
++    out = Path(args.out_dir) if args.out_dir else (root / "comparison" if root else Path("plots/mpc_vs_rl"))
++    out.mkdir(parents=True, exist_ok=True)
++    rl, mpc = _episodes(rl_path), _episodes(mpc_path)
++    seeds = sorted(set(rl) | set(mpc)) if not args.seeds else sorted(set(args.seeds))
++    report: dict[str, Any] = {"protocol": "All MC replicas, matching physical conditions, full-step summaries", "episodes": [],
++                             "study_design": args.study_design}
++    # The RL evaluation manifest is authoritative for counts and required seeds.
++    # Otherwise both controllers could omit the same MC/episode/seed and appear
++    # perfectly matched merely because their incomplete output lists agree.
++    manifest_path = rl_path / "evaluation_manifest.json"
++    if manifest_path.is_file():
++        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
++        expected_seeds = set(int(x) for x in manifest.get("training_seeds", []))
++        expected_episodes = int(manifest.get("n_episodes", 0))
++        expected_mc = int(manifest.get("n_mc", 0))
++        if not expected_seeds or expected_episodes <= 0 or expected_mc <= 0:
++            raise ValueError("Invalid PPO evaluation manifest seed/scenario/MC counts")
++        requested = set(seeds)
++        if args.seeds:
++            if requested - expected_seeds:
++                raise ValueError("Requested seeds absent from PPO evaluation manifest")
++        else:
++            seeds = sorted(expected_seeds | requested)
++        for seed in seeds:
++            epmap = rl.get(seed, {})
++            if set(epmap) != set(range(expected_episodes)):
++                raise ValueError(f"PPO seed {seed} has missing scenarios relative to evaluation manifest")
++            for ep, case in epmap.items():
++                if set(_runs(case)) != set(range(expected_mc)):
++                    raise ValueError(f"PPO seed {seed} scenario {ep} MC count mismatches evaluation manifest")
++        report["evaluation_manifest_checked"] = True
+     else:
+-        ae_series = np.full(n, ae)
+-    # The physical nominal removed-volume proxy is based on table feed x axial depth x radial width.
+-    if all(math.isfinite(v) and v > 0 for v in (ft, N)) and np.all(np.isfinite(ae_series)):
+-        nominal_mrr = (ft * N / (2*np.pi)) * omega * np.maximum(ap, 0) * np.maximum(ae_series, 0) # mm^3 / s
+-        increment = nominal_mrr * dt
+-        nominal_volume = float(np.sum(increment))
+-        cumulative_volume = np.cumsum(increment)
++        report["evaluation_manifest_checked"] = False
++        # Strict certification requires a manifest, not an assumption that
++        # whatever files happen to exist form the complete experiment.
++        if args.strict:
++            raise ValueError(f"Missing authoritative PPO evaluation manifest: {manifest_path}")
++    paired_rows: list[dict] = []
++    failed = False
++    for seed in seeds:
++        re, me = rl.get(seed, {}), mpc.get(seed, {})
++        for ep in sorted(set(re) | set(me)):
++            entry: dict = {"training_seed": seed, "episode": ep}
++            if ep not in re or ep not in me:
++                entry["status"] = "MISSING_SCENARIO"
++                failed = True
++                report["episodes"].append(entry)
++                continue
++            try:
++                rr, mm = _runs(re[ep]), _runs(me[ep])
++                if set(rr) != set(mm):
++                    raise ValueError(f"MC replicas missing or extra: RL={sorted(rr)}, MPC={sorted(mm)}")
++                entry["n_mc"] = len(rr)
++                entry["runs"] = []
++                for mc in sorted(rr):
++                    valid = compare_scenarios(re[ep], me[ep], rr[mc], mm[mc])
++                    rmetric = _full_step_metrics(rr[mc], _meta(re[ep], rr[mc]))
++                    mmetric = _full_step_metrics(mm[mc], _meta(me[ep], mm[mc]))
++                    eligible = (valid["comparable"] or
++                                (args.study_design == "as-designed" and
++                                 valid["physical_conditions_matched"] and
++                                 valid["numerical_checks_passed"]))
++                    label = ("MATCHED" if valid["comparable"] else
++                             "MATCHED_AS_DESIGNED" if eligible else "UNMATCHED")
++                    record = {"training_seed": seed, "episode": ep, "mc_index": mc,
++                              "status": label,
++                              "same_controller_constraints": bool(valid["controller_constraints_equal"]),
++                              **{f"rl_{k}": v for k, v in rmetric.items()},
++                              **{f"mpc_{k}": v for k, v in mmetric.items()}}
++                    for name in SCALARS:
++                        va, vb = rmetric[name], mmetric[name]
++                        record[f"delta_mpc_minus_rl_{name}"] = (float(vb) - float(va)) if va is not None and vb is not None else None
++                    if not eligible:
++                        failed = True
++                    paired_rows.append(record)
++                    entry["runs"].append({"mc_index": mc, "eligible": eligible, **valid})
++                entry["status"] = (
++                    "MATCHED" if all(r["comparable"] for r in entry["runs"]) else
++                    "MATCHED_AS_DESIGNED" if all(r["eligible"] for r in entry["runs"]) else
++                    "UNMATCHED")
++                if not args.strict or entry["status"] in {"MATCHED", "MATCHED_AS_DESIGNED"}:
++                    _plot_examples(rr[min(rr)], mm[min(mm)], out / f"compare_seed{seed}_ep{ep}.png",
++                                   f"Seed {seed} / scenario {ep}: {entry['status']}")
++            except (ValueError, KeyError, TypeError, IndexError) as exc:
++                failed = True
++                entry["status"] = "INVALID_DATA"
++                entry["error"] = str(exc)
++            report["episodes"].append(entry)
++    # NEVER aggregate unmatched conditions as if they were paired scientific
++    # observations. --allow-mismatch permits exploratory trajectory *figures*
++    # only; it does not relax the statistical inclusion criteria.
++    valid_rows = [r for r in paired_rows if r["status"] in {"MATCHED", "MATCHED_AS_DESIGNED"}]
++    _write_csv(out / "paired_mc_replicas.csv", paired_rows)
++    scenario_rows = _summarize(valid_rows)
++    scenario_file = out / "paired_scenario_summary.csv"
++    if scenario_rows:
++        _write_csv(scenario_file, scenario_rows)
++        _plot_paired_summary(scenario_rows, out / "paired_physical_outcomes.png")
+     else:
+-        nominal_volume = math.nan
+-        cumulative_volume = np.full(n, np.nan)
+-    fp_valid = feed[np.isfinite(feed)]
+-    reason = ep.get('termination_reason', (ep.get('summary') or {}).get('termination_reason'))
+-    passed = bool(ep.get('pass_completed', reason in PASS_REASONS))
+-    limit = _numeric(metadata.get('w_limit_m', metadata.get('w_limit')))
+-    raw_rewards = np.asarray(ep.get('rewards', []), dtype=float)
+-    return {
+-        'pass_completed': passed, 'termination_reason': reason,
+-        'simulated_time_s': float(t[-1]), 'n_environment_steps': n,
+-        'nominal_removed_volume_mm3': nominal_volume,
+-        'mean_nominal_mrr_mm3_s': (nominal_volume / t[-1] if t[-1] > 0 else math.nan),
+-        'peak_abs_sensor_displacement_m': float(np.max(wpeak)),
+-        'time_weighted_sensor_rms_m': float(np.sqrt(np.sum(dt*np.mean(w*w, axis=1)) / np.sum(dt))),
+-        'sensor_limit_m': limit,
+-        'sensor_limit_exceeded': bool(np.max(wpeak) > limit) if math.isfinite(limit) else None,
+-        'feed_progress_final': float(fp_valid[-1]) if fp_valid.size else math.nan,
+-        'total_variation_omega_rad_s': float(np.sum(np.abs(np.diff(omega)))),
+-        'total_variation_ap_mm': float(np.sum(np.abs(np.diff(ap)))),
+-        'omega_mean_rpm_time_weighted': float(np.sum(dt*omega)/np.sum(dt)*60/(2*np.pi)),
+-        'ap_mean_mm_time_weighted': float(np.sum(dt*ap)/np.sum(dt)),
+-        # Provided for inspection only; never interpret raw reward as comparable across discretizations.
+-        'raw_reward_sum_NOT_COMPARABLE': float(np.sum(raw_rewards)) if raw_rewards.size else math.nan,
+-    }, {'t': t, 'w': wpeak, 'omega': omega*60/(2*np.pi), 'ap': ap,
+-        'feed': feed, 'force': _series((ep.get('process') or {}).get('Fz_N', []), 'Fz_N', n),
+-        'cumvol': cumulative_volume}
+-
+-
+-def _scenario(ep, meta):
+-    ep = _primary(ep)
+-    return {
+-        'milling_line_y_m': ep.get('y_line_m', (ep.get('reset_info') or {}).get('y_cutter')),
+-        'reset_seed': ep.get('seed', ep.get('scenario_seed')),
+-        'reward_id': meta.get('reward_id'),
+-    }
+-
+-
+-def compare_scenarios(rl_ep, mpc_ep):
+-    er, em = _primary(rl_ep), _primary(mpc_ep)
+-    r = er.get('metadata') or rl_ep.get('metadata') or {}
+-    m = em.get('metadata') or mpc_ep.get('metadata') or {}
+-    sr, sm = _scenario(rl_ep, r), _scenario(mpc_ep, m)
+-    problems, unknown = [], []
+-    for key in META_KEYS:
+-        rv, mv = r.get(key), m.get(key)
+-        if rv is None or mv is None:
+-            unknown.append(f'metadata.{key}')
+-        elif not _same(rv, mv):
+-            problems.append({'field': key, 'rl': rv, 'mpc': mv})
+-    for key in ('milling_line_y_m', 'reset_seed'):
+-        rv, mv = sr.get(key), sm.get(key)
+-        if rv is None or mv is None or (isinstance(rv, float) and not math.isfinite(rv)) or (isinstance(mv, float) and not math.isfinite(mv)):
+-            unknown.append(key)
+-        elif not _same(rv, mv):
+-            problems.append({'field': key, 'rl': rv, 'mpc': mv})
+-    rr, mr = sr.get('reward_id'), sm.get('reward_id')
+-    if rr is None or mr is None:
+-        unknown.append('reward_id')
+-    elif rr != mr and set((rr, mr)) != {'dense', 'productive'}:
+-        problems.append({'field': 'reward_id', 'rl': rr, 'mpc': mr})
+-    # Validate controller labels and physical time grids, not equality of their whole trajectories.
+-    # Different physical durations are expected if cutting rates differ.
+-    matched = not problems and not unknown
+-    return {'comparable': matched, 'mismatches': problems, 'unknown_metadata': unknown,
+-            'rl_scenario': sr, 'mpc_scenario': sm,
+-            'note': 'Identical time step / plant parameters and scenario are necessary, but not sufficient, for independent stochastic-path pairing.'}
+-
+-
+-def _plot(rl, mpc, out: Path, comparable: bool, label: str, limit: float):
+-    titles = ('Maximum absolute sensor displacement (across sensors) [m]', 'Spindle speed [rpm]',
+-              'Axial depth of cut [mm]', 'Axial cutting force [N]',
+-              'Cumulative nominal removed volume [mm³]', 'Feed progress')
+-    keys = ('w', 'omega', 'ap', 'force', 'cumvol', 'feed')
+-    fig, axes = plt.subplots(3, 2, figsize=(13, 10))
+-    for ax, key, title in zip(axes.flatten(), keys, titles):
+-        for name, sig, color, ls in (('RL', rl, '#1f77b4', '-'), ('MPC', mpc, '#d62728', '--')):
+-            x, y = sig['t'], sig[key]
+-            ok = np.isfinite(x) & np.isfinite(y)
+-            if np.any(ok):
+-                ax.plot(x[ok], y[ok], color=color, ls=ls, linewidth=1.3, label=name)
+-        if key == 'w' and math.isfinite(limit):
+-            ax.axhline(limit, color='black', ls=':', linewidth=1, label=f'Limit {limit*1000:g} mm')
+-        ax.set_title(title, fontsize=10)
+-        ax.set_xlabel('Physical machining time [s]')
+-        ax.grid(alpha=0.25)
+-        if key == 'w':
+-            ax.legend()
+-    flag = 'MATCHED METADATA' if comparable else 'EXPLORATORY ONLY — SCENARIO MISMATCH / UNKNOWN'
+-    fig.suptitle(f'{label} | {flag}', fontsize=12)
+-    fig.tight_layout()
+-    out.parent.mkdir(parents=True, exist_ok=True)
+-    fig.savefig(out, dpi=140)
+-    plt.close(fig)
+-
+-
+-def _clean_json(v):
+-    if isinstance(v, dict):
+-        return {str(k): _clean_json(x) for k, x in v.items()}
+-    if isinstance(v, (list, tuple)):
+-        return [_clean_json(x) for x in v]
+-    if isinstance(v, float) and not math.isfinite(v):
+-        return None
+-    return v
+-
+-
+-def main(argv=None):
+-    p = argparse.ArgumentParser(description='Validated physical RL vs MPC performance comparison')
+-    p.add_argument(
+-        '--run-dir',
+-        default=None,
+-        help='Organized experiment run directory. Sets --rl-dir/--mpc-dir/--out-dir to '
+-             '<run-dir>/{evaluation,mpc,comparison} when those flags are omitted.',
+-    )
+-    p.add_argument('--rl-dir', default=None)
+-    p.add_argument('--mpc-dir', default=None)
+-    p.add_argument('--out-dir', default=None)
+-    p.add_argument('--seeds', type=int, nargs='*', default=None)
+-    p.add_argument('--strict', dest='strict', action='store_true', default=True, help='Refuse misleading plots if scenarios cannot be verified')
+-    p.add_argument('--allow-mismatch', dest='strict', action='store_false', help='Produce explicitly exploratory plots for unpaired data')
+-    a = p.parse_args(argv)
+-
+-    if a.run_dir is not None:
+-        run_dir = Path(a.run_dir).expanduser().resolve()
+-        if a.rl_dir is None:
+-            a.rl_dir = str(run_dir / 'evaluation')
+-        if a.mpc_dir is None:
+-            a.mpc_dir = str(run_dir / 'mpc')
+-        if a.out_dir is None:
+-            a.out_dir = str(run_dir / 'comparison')
+-    else:
+-        if a.rl_dir is None:
+-            a.rl_dir = 'eval_trajectories'
+-        if a.mpc_dir is None:
+-            a.mpc_dir = 'mpc_phase_trajectories'
+-        if a.out_dir is None:
+-            a.out_dir = 'plots/mpc_vs_rl'
+-
+-    rl, mpc = _load(Path(a.rl_dir)), _load(Path(a.mpc_dir))
+-    out = Path(a.out_dir)
+-    out.mkdir(parents=True, exist_ok=True)
+-    report = {'method': 'physical-time-integrated nominal volume and sensor safety; raw reward sums never ranked', 'episodes': []}
+-    seeds = sorted(set(rl) | set(mpc)) if not a.seeds else a.seeds
+-    if not seeds:
+-        print('No saved trajectories found'); return 2
+-    flagged = False
+-    for seed in seeds:
+-        for i in range(max(len(rl.get(seed, [])), len(mpc.get(seed, [])))):
+-            item = {'seed': seed, 'episode': i}
+-            re = rl.get(seed, [])[i] if i < len(rl.get(seed, [])) else None
+-            me = mpc.get(seed, [])[i] if i < len(mpc.get(seed, [])) else None
+-            if re is None or me is None:
+-                item['status'] = 'MISSING_RL_OR_MPC'
+-                flagged = True
+-            else:
+-                try:
+-                    validity = compare_scenarios(re, me)
+-                    item.update(validity)
+-                    item['rl_metrics'], rs = _metrics(_primary(re), re.get('metadata') or _primary(re).get('metadata') or {})
+-                    item['mpc_metrics'], ms = _metrics(_primary(me), me.get('metadata') or _primary(me).get('metadata') or {})
+-                    item['status'] = 'MATCHED_METADATA' if validity['comparable'] else 'UNMATCHED'
+-                    if not validity['comparable']:
+-                        flagged = True
+-                    if validity['comparable'] or not a.strict:
+-                        _plot(rs, ms, out/f'compare_seed{seed}_ep{i}.png', validity['comparable'],
+-                              f'Seed {seed} episode {i}', item['rl_metrics']['sensor_limit_m'])
+-                except (ValueError, KeyError, IndexError) as exc:
+-                    item['status'] = 'INVALID_DATA'; item['error'] = str(exc)
+-                    flagged = True
+-            report['episodes'].append(item)
+-            print(f"seed={seed} ep={i} status={item['status']}")
+-            if item.get('mismatches'):
+-                for m in item['mismatches']:
+-                    print(f"  MISMATCH {m['field']}: RL={m['rl']!r}; MPC={m['mpc']!r}")
+-            if item.get('unknown_metadata'):
+-                print('  UNKNOWN metadata: '+', '.join(item['unknown_metadata']))
+-            for key in ('rl_metrics', 'mpc_metrics'):
+-                if key in item:
+-                    v = item[key]
+-                    print(f"  {key}: pass={v['pass_completed']}, feed={v['feed_progress_final']:.3f}, "
+-                          f"peak={v['peak_abs_sensor_displacement_m']*1000:.3f} mm, "
+-                          f"volume_proxy={v['nominal_removed_volume_mm3']:.1f} mm3, "
+-                          f"duration={v['simulated_time_s']:.3f} s")
+-    (out/'paired_comparison_report.json').write_text(json.dumps(_clean_json(report), indent=2, allow_nan=False), encoding='utf-8')
+-    print(f"Report: {out/'paired_comparison_report.json'}")
+-    if flagged and a.strict:
+-        print('FAIL: comparison not certified. Fix run setup or use --allow-mismatch for visual inspection only.')
+-        return 2
+-    return 0
+-
+-
+-if __name__ == '__main__':
++        scenario_file.unlink(missing_ok=True)
++        for stale in ("paired_physical_outcomes.png", "paired_physical_outcomes.pdf"):
++            (out / stale).unlink(missing_ok=True)
++    report["n_matched_mc"] = sum(r["status"] in {"MATCHED", "MATCHED_AS_DESIGNED"} for r in paired_rows)
++    report["n_equal_authority_mc"] = sum(r["status"] == "MATCHED" for r in paired_rows)
++    report["n_as_designed_mc"] = sum(r["status"] == "MATCHED_AS_DESIGNED" for r in paired_rows)
++    report["n_unmatched_mc"] = sum(r["status"] == "UNMATCHED" for r in paired_rows)
++    report["exploratory_requested"] = bool(not args.strict)
++    report["status"] = ("EXPLORATORY_UNMATCHED" if failed and not args.strict
++                         else "UNPAIRED_OR_INVALID" if failed
++                         else "PHYSICALLY_PAIRED_AS_DESIGNED" if report["n_as_designed_mc"] else "MATCHED_EQUAL_AUTHORITY")
++    (out / "paired_comparison_report.json").write_text(json.dumps(_clean(report), indent=2, allow_nan=False), encoding="utf-8")
++    print(f"Comparison {report['status']}: {report['n_matched_mc']} matched MC runs; {report['n_unmatched_mc']} unmatched. Report: {out}")
++    return 2 if failed and args.strict else 0
++
++
++if __name__ == "__main__":
+     raise SystemExit(main())
+--- a/tests/test_critical_fixes.py
++++ b/tests/test_critical_fixes.py
+@@ -0,0 +1,365 @@
++"""Dependency-light regression contracts for the critical repair package.
++
++Run from repository root: python -m unittest discover -s tests -p test_critical_fixes.py -v
++These do not replace genuine Gym, do-mpc, physical convergence or solver tests.
++"""
++import importlib.util
++import json
++import csv
++import math
++import tempfile
++import unittest
++from unittest import mock
++from pathlib import Path
++
++import numpy as np
++
++ROOT = Path(__file__).resolve().parents[1]
++
++
++def load(name, filename):
++    spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / filename)
++    mod = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(mod)
++    return mod
++
++
++contract = load("audit_contract", "experiment_contract.py")
++compare = load("audit_compare", "compare_mpc_rl.py")
++spectrum = load("audit_spectrum", "plot_chatter_spectrum.py")
++patch = load("audit_patch", "../apply_critical_fixes.py")
++
++
++def metadata():
++    m = {key: 1. for key in compare.META_KEYS}
++    m.update(env_id="CustomODEPlateFinish-v0", reward_id="dense", dt=1.e-4,
++             n_substeps=2, step_dt=2.e-4, physical_action_high=[420., 2.],
++             physical_action_low=[41., 0.], sensor_points_m=[[.83,.2],[.83,.83]])
++    return m
++
++
++def wrap(seed, *, ap=.5, y=.2, initial=None, full=True, cap=420.):
++    meta=metadata()
++    meta["mpc"]={"effective_omega_max_rad_s":cap, "limit_cutter_w":False,
++                 "hard_w_margin":1.0, "safety_guard_enabled":False,
++                 "omega_rate_limit_rad_s2":1e7, "ap_rate_limit_mm_s":1e5,
++                 "controller_dtheta_rad":0.1, "omega_sampling_cap_enabled":True,
++                 "undersampled_mhe_exploratory":False,
++                 "mhe_sampling_bypass_requested":False,
++                 "restricted_speed_bypass_requested":False}
++    summary={"rms_w_m":.001,"max_abs_w_m":.0015,"duration_s":.01,
++             "nominal_removed_volume_mm3":50.,"mean_nominal_mrr_mm3_s":5000.,
++             "final_feed_progress":.25,"pass_completed":False,
++             "spindle_speed_total_variation_rpm":0.,"depth_total_variation_mm":None,
++             "rms_force_N":5.,"peak_force_N":7.}
++    return {"metadata":meta,"episode":0,"seed":0,"runs":[
++        {"mc_index":0,"seed":seed,"scenario_seed":seed,"y_line_m":y,
++         "ap_fixed_mm":ap, "reset_options":{"y0":y,"ap":ap},
++         "reset_info":{"y_cutter":y,"ap_fixed_mm":ap,"x_modal":initial if initial is not None else [0.01,0.02]},
++         "summary":summary if full else {"rms_w_m":.001},
++         "times":[0.0002,0.0004],"w_sensor":[[0.001,0.001]]*2,
++         "physical_actions":[[200,ap]]*2,
++         "termination_reason":"environment_time_limit"}]}
++
++
++class ConfigContracts(unittest.TestCase):
++    def test_deep_plant_reward_noise_propagation(self):
++        cfg={"plant":{"rpm_min":400,"rpm_max":4000,"ap_max":12,"w_limit":.003},
++             "reward":{"truncation_penalty":425,"pass_completion_bonus":200},
++             "noise":{"process_noise_std":0.,"obs_noise_std":0.,
++                      "initial_eta_std":1e-7,"dynamics_uncertainty_std":.001,
++                      "randomize_y0":True}}
++        kwargs=contract.resolve_env_options(cfg)
++        self.assertAlmostEqual(kwargs["omega_min"],400*math.pi/30)
++        self.assertAlmostEqual(kwargs["omega_max"],4000*math.pi/30)
++        self.assertEqual(kwargs["truncation_penalty"],425)
++        self.assertEqual(kwargs["pass_completion_bonus"],200)
++        self.assertEqual(kwargs["initial_eta_std"],1e-7)
++        self.assertEqual(contract.resolve_noise_flags(cfg)["dynamics_uncertainty_std"],.001)
++
++    def test_refuse_unknown_or_colliding_keys(self):
++        for cfg in ({"plant":{"rpm_mn":400}},
++                    {"plant":{"rpm_min":400,"omega_min":1}},
++                    {"reward":"productive"},
++                    {"noise":{"process_noise_std":-.3}}):
++            with self.subTest(cfg=cfg), self.assertRaises(ValueError):
++                contract.resolve_env_options(cfg)
++
++
++class MPCConfigurationContracts(unittest.TestCase):
++    def test_installer_actually_installs_mpc_yaml_section(self):
++        import yaml
++        package=(ROOT/"configs/base.yaml").read_text()
++        old=package.split("# V4 phase-domain NMPC/MHE settings.")[0]
++        old=old.replace("reward_id: productive\n", "")
++        old=old.replace("reward:\n",
++                        "# Reward gains / weights (plate_rewards / train REWARD_KWARGS)\nreward:\n", 1)
++        corrected=patch.update_base_config(old)
++        self.assertIn("mpc:",corrected)
++        cfg=yaml.safe_load(corrected)
++        self.assertEqual(cfg["mpc"]["controller"]["omega_rate"],20000.0)
++        self.assertTrue(cfg["mpc"]["safety"]["limit_cutter_w"])
++
++    def test_yaml_covers_nmpc_estimator_safety_solver_and_preserves_limits(self):
++        import yaml
++        conf=yaml.safe_load((ROOT/"configs/base.yaml").read_text())
++        argv=contract.resolve_mpc_config_argv(conf["mpc"])
++        self.assertIn("--mpc-horizon", argv)
++        self.assertIn("--mhe-horizon", argv)
++        self.assertIn("--meas-w", argv)
++        self.assertIn("--max-iter", argv)
++        self.assertIn("--limit-cutter-w", argv)
++        self.assertIn("--no-safety-guard", argv)  # original V4 default
++        self.assertIn("--omega-sampling-cap", argv)
++        self.assertEqual(argv[argv.index("--omega-rate")+1], "20000.0")
++        self.assertEqual(argv[argv.index("--ap-rate")+1], "20.0")
++        self.assertEqual(argv[argv.index("--hard-w-margin")+1], "0.8")
++
++    def test_mpc_yaml_cannot_silently_add_unknown_or_nonphysical_values(self):
++        for cfg in ({"model":{"n_modez":3}}, {"solver":{"max_iter":0}},
++                    {"safety":{"hard_w_margin":1.5}},
++                    {"estimator":{"meas_w":0.0}},
++                    {"model":{"omega_sampling_cap":"false"}}):
++            with self.subTest(cfg=cfg), self.assertRaises(ValueError):
++                contract.resolve_mpc_config_argv(cfg)
++
++    def test_extra_cli_cannot_overwrite_paired_simulation_definition(self):
++        for override in (["--dt","0.0001"], ["--plant-override={}"],
++                         ["--scenario-manifest","other.csv"],
++                         ["--no-randomize-y0"], ["--seeds","7"]):
++            with self.subTest(override=override), self.assertRaises(ValueError):
++                contract.validate_mpc_passthrough_args(override)
++        contract.validate_mpc_passthrough_args(["--dtheta-frac", "0.055"])
++
++
++class InstallerContracts(unittest.TestCase):
++    def test_install_rollback_after_second_replace_failure(self):
++        with tempfile.TemporaryDirectory() as path:
++            root=Path(path)
++            original=root/"first.py"
++            original.write_text("X = 1\n",encoding="utf-8")
++            extra_source=root/"second.py"
++            extra_source.write_text("Y = 2\n",encoding="utf-8")
++            import os
++            real_replace = os.replace
++            calls = [0]
++            def fail_second(src, dst):
++                calls[0] += 1
++                if calls[0] == 2:
++                    raise OSError("simulated filesystem failure")
++                return real_replace(src, dst)
++            with mock.patch.dict(patch.UPDATERS,
++                                 {"first.py":lambda src: src.replace("X = 1", "X = 3"),
++                                  "second.py":lambda src: src.replace("Y = 2", "Y = 4")},clear=True), \
++                 mock.patch.dict(patch.EXPECTED_GIT_BLOBS,
++                                 {"first.py":patch.blob_sha("X = 1\n"),
++                                  "second.py":patch.blob_sha("Y = 2\n")},clear=True), \
++                 mock.patch.dict(patch.REPLACEMENTS,{},clear=True), \
++                 mock.patch("os.replace",side_effect=fail_second):
++                with self.assertRaisesRegex(OSError,"simulated filesystem failure"):
++                    patch.create(root,apply=True)
++            self.assertEqual(calls[0],2)
++            self.assertEqual(original.read_text(),"X = 1\n")
++            self.assertEqual(extra_source.read_text(),"Y = 2\n")
++
++    def test_patch_does_not_weaken_safety_settings_to_force_equal_outcomes(self):
++        import inspect
++        src=inspect.getsource(patch.update_experiment)
++        for dangerous in ('--omega-rate", "10000000"', '--ap-rate", "100000"',
++                          '"--no-limit-cutter-w"', '"--hard-w-margin", "1.0"'):
++            self.assertNotIn(dangerous, src)
++        self.assertIn("resolve_mpc_config_argv",src)
++
++
++class PairingContracts(unittest.TestCase):
++    def test_exact_pairing_and_actual_seed_priority(self):
++        r=wrap(1000)
++        m=wrap(1000)
++        # Outer seed is the policy seed, but scenario_seed is the physical reset.
++        m["runs"][0]["seed"]=999
++        d=compare.compare_scenarios(r,m)
++        self.assertTrue(d["comparable"],d)
++
++    def test_missing_initial_state_cannot_be_certified(self):
++        r,m = wrap(1000),wrap(1000)
++        del r["runs"][0]["reset_info"]["x_modal"]
++        result=compare.compare_scenarios(r,m)
++        self.assertFalse(result["comparable"])
++        self.assertIn("initial_modal_state", result["unknown_metadata"])
++
++    def test_mhe_bypass_is_exploratory_not_certified(self):
++        for flag in ("undersampled_mhe_exploratory", "mhe_sampling_bypass_requested",
++                     "restricted_speed_bypass_requested"):
++            with self.subTest(flag=flag):
++                r,m=wrap(1000),wrap(1000)
++                m["metadata"]["mpc"][flag]=True
++                result=compare.compare_scenarios(r,m)
++                self.assertFalse(result["comparable"])
++                self.assertIn("mpc." + flag,
++                              {x["field"] for x in result["mismatches"]})
++
++    def test_phase_sampling_cap_cannot_be_disabled_in_certified_comparison(self):
++        r,m=wrap(1000),wrap(1000)
++        m["metadata"]["mpc"]["omega_sampling_cap_enabled"]=False
++        result=compare.compare_scenarios(r,m)
++        self.assertFalse(result["comparable"])
++
++    def test_fixed_finishing_ap_rejected(self):
++        r,m=wrap(1000),wrap(1000,ap=.8)
++        d=compare.compare_scenarios(r,m)
++        self.assertFalse(d["comparable"])
++        self.assertIn("ap_fixed_mm", {i["field"] for i in d["mismatches"]})
++
++    def test_reset_modal_state_mismatch_rejected(self):
++        r,m=wrap(1000),wrap(1000,initial=[0.01,.022])
++        d=compare.compare_scenarios(r,m)
++        self.assertIn("initial_modal_state", {i["field"] for i in d["mismatches"]})
++
++    def test_restricted_mpc_range_rejected(self):
++        r,m=wrap(1000),wrap(1000,cap=400.)
++        d=compare.compare_scenarios(r,m)
++        self.assertIn("mpc_effective_omega_max_rad_s", {i["field"] for i in d["mismatches"]})
++
++    def test_force_metrics_required_for_certified_physical_comparison(self):
++        obj=wrap(1000)
++        del obj["runs"][0]["summary"]["peak_force_N"]
++        with self.assertRaisesRegex(ValueError, "full-resolution"):
++            compare._full_step_metrics(obj["runs"][0], obj["metadata"])
++
++    def test_allow_mismatch_never_aggregates_unpaired_scenarios(self):
++        with tempfile.TemporaryDirectory() as root:
++            home=Path(root)
++            for dirname in ("evaluation","mpc"):
++                (home/dirname).mkdir()
++            rl,mpc=wrap(1000),wrap(1000,ap=.75)
++            for dirname,obj in (("evaluation",rl),("mpc",mpc)):
++                (home/dirname/"trajectories_seed0.json").write_text(json.dumps([obj]))
++            self.assertEqual(compare.main(["--run-dir",str(home),"--allow-mismatch"]),0)
++            report=json.loads((home/"comparison/paired_comparison_report.json").read_text())
++            self.assertEqual(report["status"],"EXPLORATORY_UNMATCHED")
++            self.assertEqual(report["n_matched_mc"],0)
++            self.assertFalse((home/"comparison/paired_scenario_summary.csv").exists())
++
++    def test_missing_full_step_volume_never_reconstructed_from_decimation(self):
++        obj=wrap(1000,full=False)
++        with self.assertRaisesRegex(ValueError,"full-resolution"):
++            compare._full_step_metrics(obj["runs"][0], obj["metadata"])
++
++    def test_end_to_end_pairing_uses_all_mc_replicas(self):
++        with tempfile.TemporaryDirectory() as root:
++            home=Path(root)
++            (home/"evaluation").mkdir()
++            (home/"mpc").mkdir()
++            rl,mpc=[],[]
++            for ep in range(2):
++                ep_rl={"episode":ep,"seed":0,"metadata":metadata(),"runs":[]}
++                ep_mpc={"episode":ep,"seed":0,"metadata":metadata(),"runs":[]}
++                ep_mpc["metadata"]["mpc"]={"effective_omega_max_rad_s":420.,
++                    "limit_cutter_w":False,"hard_w_margin":1.0,"safety_guard_enabled":False,
++                    "omega_rate_limit_rad_s2":1e7,"ap_rate_limit_mm_s":1e5,
++                    "controller_dtheta_rad":0.1, "omega_sampling_cap_enabled":True,
++                 "undersampled_mhe_exploratory":False,
++                 "mhe_sampling_bypass_requested":False,
++                 "restricted_speed_bypass_requested":False}
++                for mc in range(3):
++                    seed=1000+3*ep+mc
++                    a,b=wrap(seed),wrap(seed)
++                    a["runs"][0]["mc_index"]=mc
++                    b["runs"][0]["mc_index"]=mc
++                    ep_rl["runs"].append(a["runs"][0])
++                    ep_mpc["runs"].append(b["runs"][0])
++                rl.append(ep_rl);mpc.append(ep_mpc)
++            (home/"evaluation"/"trajectories_seed0.json").write_text(json.dumps(rl))
++            (home/"mpc"/"trajectories_seed0.json").write_text(json.dumps(mpc))
++            (home/"evaluation"/"evaluation_manifest.json").write_text(
++                json.dumps({"training_seeds":[0],"n_episodes":2,"n_mc":3}))
++            self.assertEqual(compare.main(["--run-dir",str(home)]),0)
++            with (home/"comparison"/"paired_mc_replicas.csv").open(newline="") as fh:
++                rows=list(csv.DictReader(fh))
++            self.assertEqual(len(rows),6)
++            with (home/"comparison"/"paired_scenario_summary.csv").open(newline="") as fh:
++                summary=list(csv.DictReader(fh))
++            self.assertEqual(len(summary),2)
++            self.assertEqual([int(r["n_mc"]) for r in summary],[3,3])
++
++    def test_as_designed_study_keeps_method_specific_constraints_and_labels_them(self):
++        with tempfile.TemporaryDirectory() as root:
++            home=Path(root)
++            for dirname in ("evaluation", "mpc"):
++                (home/dirname).mkdir()
++            rl,mpc=wrap(1000),wrap(1000)
++            mpc["metadata"]["mpc"].update(
++                omega_rate_limit_rad_s2=20000.0,
++                ap_rate_limit_mm_s=20.0,
++                limit_cutter_w=True,
++                hard_w_margin=0.8,
++            )
++            (home/"evaluation/trajectories_seed0.json").write_text(json.dumps([rl]))
++            (home/"mpc/trajectories_seed0.json").write_text(json.dumps([mpc]))
++            (home/"evaluation/evaluation_manifest.json").write_text(
++                json.dumps({"training_seeds":[0],"n_episodes":1,"n_mc":1}))
++            self.assertEqual(compare.main(["--run-dir",str(home)]),2)
++            self.assertEqual(compare.main(["--run-dir",str(home),
++                                            "--study-design","as-designed"]),0)
++            report=json.loads((home/"comparison/paired_comparison_report.json").read_text())
++            self.assertEqual(report["status"],"PHYSICALLY_PAIRED_AS_DESIGNED")
++            self.assertEqual(report["n_as_designed_mc"],1)
++            self.assertEqual(report["n_equal_authority_mc"],0)
++            with (home/"comparison/paired_scenario_summary.csv").open(newline="") as fh:
++                self.assertEqual(len(list(csv.DictReader(fh))),1)
++
++    def test_noncontiguous_mc_or_scenario_indices_are_rejected(self):
++        bad=wrap(1000)
++        bad["runs"][0]["mc_index"]=3
++        with self.assertRaisesRegex(ValueError,"noncontiguous MC"):
++            compare._runs(bad)
++        with tempfile.TemporaryDirectory() as folder:
++            root=Path(folder)
++            root.mkdir(exist_ok=True)
++            bad["episode"]=2
++            (root/"trajectories_seed0.json").write_text(json.dumps([bad]))
++            with self.assertRaisesRegex(ValueError,"noncontiguous"):
++                compare._episodes(root)
++
++    def test_evaluation_manifest_rejects_missing_seed_or_replica(self):
++        with tempfile.TemporaryDirectory() as folder:
++            root=Path(folder)
++            for name in ("evaluation","mpc"):
++                (root/name).mkdir()
++                (root/name/"trajectories_seed0.json").write_text(json.dumps([wrap(1000)]))
++            (root/"evaluation/evaluation_manifest.json").write_text(
++                json.dumps({"training_seeds":[0,1],"n_episodes":1,"n_mc":1}))
++            with self.assertRaisesRegex(ValueError,"missing scenarios"):
++                compare.main(["--run-dir",str(root)])
++
++    def test_mc_pair_aggregation_does_not_pseudoreplicate(self):
++        rows=[]
++        for seed in [0]:
++            for ep in [0,1]:
++                for mc in range(5):
++                    rows.append({"training_seed":seed,"episode":ep,"mc_index":mc,
++                                 "rl_rms_w_m":2+mc,"mpc_rms_w_m":1+mc,
++                                 "delta_mpc_minus_rl_rms_w_m":-1})
++        outcomes=compare._summarize(rows)
++        self.assertEqual(len(outcomes),2)
++        self.assertEqual(outcomes[0]["n_mc"],5)
++        self.assertEqual(outcomes[0]["delta_rms_w_m_mean"],-1)
++
++
++class SpectrumContracts(unittest.TestCase):
++    def test_welch_detects_known_sinusoid(self):
++        fs=1000
++        t=np.arange(8192)/fs
++        f,p=spectrum.welch_displacement(np.sin(2*np.pi*83*t)*1e-3,fs,2048)
++        self.assertAlmostEqual(float(f[np.argmax(p)]),83,delta=fs/2048)
++        integrate = getattr(np, "trapezoid", np.trapz)
++        self.assertAlmostEqual(float(integrate(p,f)), 0.5e-6,delta=0.05e-6)
++
++    def test_stride_rejected(self):
++        t=np.arange(256)*.001
++        run={"times":t.tolist(),"w_sensor":[[.001]]*256,"length":256}
++        with self.assertRaisesRegex(ValueError,"record_every"):
++            spectrum._physical_trace(run,{"trajectory_record_every":4,"step_dt":.001},0)
++
++if __name__=='__main__':
++    unittest.main()
+--- a/scripts/plot_chatter_spectrum.py
++++ b/scripts/plot_chatter_spectrum.py
+@@ -0,0 +1,122 @@
++"""Plot high-fidelity vibration spectra from FULL-resolution paired trajectories.
++
++Welch PSD is computed on original saved per-environment-step observations. This
++script REFUSES record_every>1 data, nonuniform time, missing sensor measurements,
++or undersampled target frequencies. It never interpolates to fake bandwidth.
++A PSD of stored sensor samples cannot establish inter-RK4-substep peaks.
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import math
++from pathlib import Path
++
++import numpy as np
++
++
++def welch_displacement(signal: np.ndarray, fs: float, nperseg: int = 4096):
++    x = np.asarray(signal, dtype=float).reshape(-1)
++    if x.size < 256 or not np.isfinite(x).all() or not 0 < fs < float("inf"):
++        raise ValueError("Need >=256 finite full-rate samples and a positive sampling frequency")
++    n = min(int(nperseg), x.size)
++    if n < 256:
++        raise ValueError("Welch segment too short")
++    hop = n // 2
++    window = np.hanning(n)
++    norm = fs * float(np.dot(window, window))
++    accum = np.zeros(n//2 + 1)
++    count = 0
++    for start in range(0, x.size - n + 1, hop):
++        chunk = x[start:start+n]
++        detrended = chunk - np.mean(chunk)
++        y = np.fft.rfft(detrended * window)
++        psd = (np.abs(y)**2) / norm
++        if n % 2 == 0:
++            psd[1:-1] *= 2
++        else:
++            psd[1:] *= 2
++        accum += psd
++        count += 1
++    if count <= 0:
++        raise ValueError("Insufficient segments")
++    return np.fft.rfftfreq(n, d=1/fs), accum/count
++
++
++def _load_case(file: Path, episode: int, mc: int):
++    episodes = json.loads(file.read_text(encoding="utf-8"))
++    for idx, outer in enumerate(episodes):
++        if int(outer.get("episode", idx)) != episode:
++            continue
++        meta = outer.get("metadata", {})
++        runs = outer.get("runs") or [outer]
++        for j, run in enumerate(runs):
++            if int(run.get("mc_index", j)) == mc:
++                return run, run.get("metadata") or meta
++    raise ValueError(f"No episode={episode} MC={mc} in {file}")
++
++
++def _physical_trace(run: dict, meta: dict, sensor: int):
++    rec = int(meta.get("trajectory_record_every", 1))
++    if rec != 1:
++        raise ValueError(f"Saved stride record_every={rec}; full-rate PSD prohibited")
++    t = np.asarray(run.get("times", []), dtype=float).reshape(-1)
++    s = np.asarray(run.get("w_sensor", []), dtype=float)
++    if s.ndim != 2 or not 0 <= sensor < s.shape[1] or len(t) != len(s):
++        raise ValueError("Sensor trace absent or shape mismatch")
++    if not np.isfinite(t).all() or len(t) < 256:
++        raise ValueError("Too few or invalid time samples")
++    dd = np.diff(t)
++    dt = float(np.median(dd))
++    if dt <= 0 or not np.allclose(dd, dt, atol=1e-8, rtol=1e-4):
++        raise ValueError("Nonuniform/missing sample clock; cannot compute Welch PSD without resampling")
++    declared_dt = float(meta.get("step_dt", dt))
++    if not math.isclose(declared_dt, dt, rel_tol=1e-4, abs_tol=1e-8):
++        raise ValueError("Measured time stride differs from declared physical environment step")
++    if int(run.get("length", len(t))) != len(t):
++        raise ValueError("Full-step count differs from stored samples")
++    return t, s[:, sensor], 1/dt
++
++
++def main(argv=None):
++    p=argparse.ArgumentParser(description=__doc__)
++    p.add_argument("--run-dir", required=True, type=Path)
++    p.add_argument("--training-seed", type=int, default=0)
++    p.add_argument("--episode", type=int, default=0)
++    p.add_argument("--mc", type=int, default=0)
++    p.add_argument("--sensor", type=int, default=0)
++    p.add_argument("--min-analysed-frequency-hz", type=float, default=1.0)
++    p.add_argument("--max-analysed-frequency-hz", type=float, default=None)
++    a=p.parse_args(argv)
++    rl, rm=_load_case(a.run_dir/"evaluation"/f"trajectories_seed{a.training_seed}.json", a.episode,a.mc)
++    mc, mm=_load_case(a.run_dir/"mpc"/f"trajectories_seed{a.training_seed}.json", a.episode,a.mc)
++    rt, rw, rf=_physical_trace(rl, rm, a.sensor)
++    mt, mw, mf=_physical_trace(mc, mm, a.sensor)
++    nyquist=min(rf,mf)/2
++    fmax = a.max_analysed_frequency_hz or (0.8*nyquist)
++    if fmax > nyquist or fmax <= a.min_analysed_frequency_hz:
++        raise ValueError(f"Requested frequency range exceeds supported Nyquist {nyquist:g} Hz")
++    freqr, pr=welch_displacement(rw,rf)
++    freqm, pm=welch_displacement(mw,mf)
++    import matplotlib
++    matplotlib.use("Agg")
++    import matplotlib.pyplot as plt
++    fig, ax=plt.subplots(figsize=(9,5.2))
++    for name,freq,px in (("PPO",freqr,pr),("NMPC+MHE",freqm,pm)):
++        filt=(freq>=a.min_analysed_frequency_hz)&(freq<=fmax)
++        ax.semilogy(freq[filt], np.maximum(px[filt],1e-30)*1e12, label=name)
++    ax.set(xlabel="Frequency [Hz]", ylabel="Displacement PSD [µm²/Hz]",
++           title=f"Sensor {a.sensor+1}, seed {a.training_seed}, scenario {a.episode}, MC {a.mc}")
++    ax.grid(alpha=.25, which="both")
++    ax.legend()
++    fig.tight_layout()
++    out=a.run_dir/"comparison"/f"welch_psd_seed{a.training_seed}_ep{a.episode}_mc{a.mc}_sensor{a.sensor}.png"
++    out.parent.mkdir(parents=True, exist_ok=True)
++    fig.savefig(out,dpi=300)
++    fig.savefig(out.with_suffix('.pdf'))
++    plt.close(fig)
++    print(f"Saved {out}; sample Nyquist={nyquist:.3f} Hz. A full-step signal still may miss RK4 intersubstep peaks.")
++    return 0
++
++if __name__=='__main__':
++    raise SystemExit(main())

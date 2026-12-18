@@ -1,0 +1,8 @@
+# Mode II: PPO controls spindle speed; axial depth randomized per episode.
+extends: base.yaml
+env_id: CustomODEPlateFinish-v0
+reward: dense
+ap_max: 2.0
+plant:
+  ap_max: 2.0
+# Effective reward override is defined in base.yaml: reward_params_finishing.
