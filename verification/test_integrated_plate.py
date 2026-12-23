@@ -27,8 +27,20 @@ class Integrated(unittest.TestCase):
         scales = np.sqrt(p.M_modal) * om
         np.testing.assert_allclose((B.T @ K @ B) / np.outer(scales, scales), np.eye(6), atol=1e-8)
         np.testing.assert_allclose(w, om, rtol=1e-4)
-        mac = (U.reshape(-1, 6).T @ V[:12, :12].reshape(-1, 6)).diagonal() ** 2
-        print("rad/s", om, "MAC", mac)
+        # Compare the same physical trial functions. The first 12x12 shifted-
+        # Jacobi functions are identical in the 14x14 basis, so zero-pad the
+        # 12x12 coefficient vectors before computing the normalized MAC.
+        U_pad = np.zeros_like(V)
+        U_pad[:12, :12, :] = U
+        U_flat = U_pad.reshape(-1, 6)
+        V_flat = V.reshape(-1, 6)
+        mac_matrix = (U_flat.T @ V_flat) ** 2 / np.outer(
+            np.sum(U_flat**2, axis=0), np.sum(V_flat**2, axis=0)
+        )
+        matching = np.argmax(mac_matrix, axis=1)
+        mac = mac_matrix[np.arange(6), matching]
+        print("rad/s", om, "MAC", mac, "matching", matching)
+        self.assertEqual(len(set(matching.tolist())), 6)
         self.assertGreater(min(mac), 0.999)
         np.testing.assert_allclose(p.mode_vector(0, 0.3), 0)
         self.assertLess(max(abs(p.mode_vector(1e-8, 0.3) / 1e-8)), 1e-5)

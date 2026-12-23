@@ -60,6 +60,9 @@ trial_*/
 # Root-level figure drafts (keep intentional figures under paper_figures/ if needed)
 /*.pdf
 /*.png
+*.png
+*.csv
+
 
 # Jupyter / pytest / OS
 .ipynb_checkpoints/

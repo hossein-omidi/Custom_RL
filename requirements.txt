@@ -1,5 +1,6 @@
 gymnasium>=0.28.0
 numpy>=1.21.0
+scipy>=1.8.0
 stable-baselines3>=2.0.0
 matplotlib>=3.5.0
 casadi>=3.6.0

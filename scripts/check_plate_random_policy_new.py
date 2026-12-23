@@ -2,8 +2,8 @@
 
 Run from the project root:
 
-    python scripts/check_plate_random_policy.py
-    python scripts/check_plate_random_policy.py --fixed-action --rpm 1000 --ap 0.5
+    python scripts/check_plate_random_policy_new.py
+    python scripts/check_plate_random_policy_new.py --fixed-action --rpm 1000 --ap 0.5
 
 This script does not train an agent and does not run Monte Carlo evaluation.
 It checks that:
@@ -27,7 +27,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from custom_rl import DEFAULT_PLOT_DIR, register_envs
-from custom_rl.plants import f_nonlinear2_face_milling as fm
+from custom_rl.eval.open_loop_diagnostics import force_snapshot
+from custom_rl.envs.registration import gym_make_plate, DEFAULT_ENV_DT, DEFAULT_ENV_N_SUBSTEPS
 from custom_rl.plants.plate import RPM_MAX, RPM_MIN, omega_to_rpm, rpm_to_omega
 
 ENV_ID = "CustomODEPlate-v0"
@@ -36,7 +37,7 @@ ENV_ID = "CustomODEPlate-v0"
 def make_registered_plate_env(**env_kwargs: Any) -> gym.Env:
     """Create the registered plate environment using the same workflow as training."""
     register_envs()
-    return gym.make(ENV_ID, **env_kwargs)
+    return gym_make_plate(ENV_ID, **env_kwargs)
 
 
 def _depth_bounds_from_plant(plant: Any) -> tuple[float, float]:
@@ -89,12 +90,10 @@ def normalized_to_physical(
     low = np.asarray(low, dtype=np.float64).reshape(-1)
     high = np.asarray(high, dtype=np.float64).reshape(-1)
 
-    if action.size < low.size:
-        padded = np.zeros(low.size, dtype=np.float64)
-        padded[: action.size] = action
-        action = padded
-    elif action.size > low.size:
-        action = action[: low.size]
+    if action.size != low.size or low.size != high.size:
+        raise ValueError("Action/bounds shape mismatch")
+    if not np.isfinite(action).all():
+        raise ValueError("Nonfinite action")
 
     action = np.clip(action, -1.0, 1.0)
     return low + 0.5 * (action + 1.0) * (high - low)
@@ -134,75 +133,9 @@ def _finite_or_nan(value: Any) -> float:
     return out if np.isfinite(out) else float("nan")
 
 
-def _last_force_diagnostics() -> dict[str, Any]:
-    """Return one compact regenerative-force diagnostic snapshot.
-
-    The face-milling force module computes the regenerative chip thickness from
-    the delayed state x(t-tau). These diagnostics are the direct evidence that
-    the delayed path is active: after one tooth period, delta_rel_mm should be
-    nonzero whenever the plate has nonzero vibration.
-    """
-    fi = fm.get_last_force_info() if hasattr(fm, "get_last_force_info") else None
-
-    state_hist = getattr(fm, "_state_history", [])
-    kin_hist = getattr(fm, "_kinematic_history", [])
-
-    out: dict[str, Any] = {
-        "state_history_len": int(len(state_hist)) if isinstance(state_hist, list) else 0,
-        "kinematic_history_len": int(len(kin_hist)) if isinstance(kin_hist, list) else 0,
-        "tau_s": float("nan"),
-        "omega_rpm": float("nan"),
-        "ap_mm": float("nan"),
-        "ae_mm": float("nan"),
-        "engaged_teeth": 0,
-        "delta_rel_x_mm": float("nan"),
-        "delta_rel_y_mm": float("nan"),
-        "delta_rel_z_mm": float("nan"),
-        "delta_rel_norm_mm": float("nan"),
-        "rel_now_z_mm": float("nan"),
-        "rel_delay_z_mm": float("nan"),
-        "max_chip_raw_mm": float("nan"),
-        "max_chip_eff_mm": float("nan"),
-        "mean_chip_eff_mm": float("nan"),
-        "Fz_total_N": float("nan"),
-        "F_total_norm_N": float("nan"),
-    }
-
-    if fi is None:
-        return out
-
-    delta_rel = np.asarray(getattr(fi, "delta_rel_mm", np.full(3, np.nan)), dtype=np.float64).reshape(-1)
-    rel_now = np.asarray(getattr(fi, "rel_now_mm", np.full(3, np.nan)), dtype=np.float64).reshape(-1)
-    rel_delay = np.asarray(getattr(fi, "rel_delay_mm", np.full(3, np.nan)), dtype=np.float64).reshape(-1)
-    chip_raw = np.asarray(getattr(fi, "chip_raw_mm", []), dtype=np.float64).reshape(-1)
-    chip_eff = np.asarray(getattr(fi, "chip_eff_mm", []), dtype=np.float64).reshape(-1)
-    engagement = np.asarray(getattr(fi, "engagement", []), dtype=bool).reshape(-1)
-    F_total = np.asarray(getattr(fi, "F_total_N", np.full(3, np.nan)), dtype=np.float64).reshape(-1)
-
-    if delta_rel.size >= 3:
-        out["delta_rel_x_mm"] = _finite_or_nan(delta_rel[0])
-        out["delta_rel_y_mm"] = _finite_or_nan(delta_rel[1])
-        out["delta_rel_z_mm"] = _finite_or_nan(delta_rel[2])
-        out["delta_rel_norm_mm"] = _finite_or_nan(np.linalg.norm(delta_rel[:3]))
-    if rel_now.size >= 3:
-        out["rel_now_z_mm"] = _finite_or_nan(rel_now[2])
-    if rel_delay.size >= 3:
-        out["rel_delay_z_mm"] = _finite_or_nan(rel_delay[2])
-    if chip_raw.size:
-        out["max_chip_raw_mm"] = _finite_or_nan(np.max(chip_raw))
-    if chip_eff.size:
-        out["max_chip_eff_mm"] = _finite_or_nan(np.max(chip_eff))
-        out["mean_chip_eff_mm"] = _finite_or_nan(np.mean(chip_eff))
-    if F_total.size >= 3:
-        out["Fz_total_N"] = _finite_or_nan(F_total[2])
-        out["F_total_norm_N"] = _finite_or_nan(np.linalg.norm(F_total[:3]))
-
-    out["tau_s"] = _finite_or_nan(getattr(fi, "tau", np.nan))
-    out["omega_rpm"] = _finite_or_nan(getattr(fi, "n_rpm", np.nan))
-    out["ap_mm"] = _finite_or_nan(getattr(fi, "ap_mm", np.nan))
-    out["ae_mm"] = _finite_or_nan(getattr(fi, "ae_mm", np.nan))
-    out["engaged_teeth"] = int(np.count_nonzero(engagement))
-    return out
+def _last_force_diagnostics(plant, t: float) -> dict[str, Any]:
+    """Read the current plant instance; stale/missing accepted data is an error."""
+    return force_snapshot(plant, t)
 
 
 def _diag_series(diags: list[dict[str, Any]], key: str) -> np.ndarray:
@@ -211,9 +144,11 @@ def _diag_series(diags: list[dict[str, Any]], key: str) -> np.ndarray:
 
 def _json_safe(value: Any) -> Any:
     if isinstance(value, np.ndarray):
-        return value.tolist()
+        return _json_safe(value.tolist())
     if isinstance(value, np.generic):
-        return value.item()
+        return _json_safe(value.item())
+    if isinstance(value, float) and not np.isfinite(value):
+        return None
     if isinstance(value, dict):
         return {str(k): _json_safe(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
@@ -231,7 +166,7 @@ def run_rollout(
     """Run one random/fixed-policy rollout and collect diagnostic arrays."""
     obs, info = env.reset(seed=seed, options=reset_options)
     plant = env.unwrapped.plant
-    action_low, action_high = _physical_action_bounds(plant)
+    env.action_space.seed(seed)
 
     times: list[float] = []
     observations: list[np.ndarray] = []
@@ -255,10 +190,10 @@ def run_rollout(
         obs_arr = np.asarray(obs, dtype=np.float64).reshape(-1)
         action_arr = np.asarray(action, dtype=np.float64).reshape(-1)
 
-        times.append(float(info.get("t", (step + 1) * getattr(env.unwrapped, "dt", 1.0))))
+        times.append(float(info["t"]))
         observations.append(obs_arr.copy())
         actions_norm.append(action_arr.copy())
-        actions_phys.append(normalized_to_physical(action_arr, action_low, action_high))
+        actions_phys.append(plant._scale_action(action_arr))
         rewards.append(float(reward))
         terminated_flags.append(bool(terminated))
         truncated_flags.append(bool(truncated))
@@ -272,7 +207,7 @@ def run_rollout(
         if "reward_terms" in info:
             reward_terms_hist.append(dict(info["reward_terms"]))
 
-        diag = _last_force_diagnostics()
+        diag = _last_force_diagnostics(plant, times[-1])
         diag["t_env_s"] = float(info.get("t", times[-1] if times else np.nan))
         force_diagnostics_hist.append(diag)
 
@@ -311,7 +246,7 @@ def plot_regeneration_diagnostics(
     out_dir: Path,
     title_suffix: str,
 ) -> dict[str, Any]:
-    """Save plots and JSON summary proving delay/regeneration activity."""
+    """Save plots and JSON evidence of delay and regenerative chip activity."""
     out_dir.mkdir(parents=True, exist_ok=True)
 
     times = np.asarray(rollout["times"], dtype=np.float64)
@@ -330,7 +265,9 @@ def plot_regeneration_diagnostics(
             json.dump(_json_safe(summary), f, indent=2)
         return summary
 
-    n = min(times.size, len(diags))
+    if times.size != len(diags):
+        raise RuntimeError("Force diagnostics and accepted times differ")
+    n = times.size
     times = times[:n]
     diags = diags[:n]
 
@@ -352,11 +289,9 @@ def plot_regeneration_diagnostics(
         if w_arr.ndim == 2 and w_arr.shape[0] > 0:
             max_abs_w[: w_arr.shape[0]] = np.max(np.abs(w_arr), axis=1)
 
-    finite_delta = np.isfinite(delta_norm)
-    finite_tau = np.isfinite(tau)
-    # A practical proof that regenerative displacement was actually evaluated:
-    # after one tooth period, the current-minus-delayed relative displacement is nonzero.
-    regen_active = finite_delta & finite_tau & (times >= tau) & (delta_norm > 1e-12)
+    available = _diag_series(diags, "delay_available").astype(bool)
+    actual_chip_increment = _diag_series(diags, "max_abs_regen_chip_mm")
+    regen_active = available & (actual_chip_increment > 1e-12)
     first_regen_time = float(times[np.argmax(regen_active)]) if np.any(regen_active) else float("nan")
 
     w_limit = getattr(plant, "w_limit", None)
@@ -373,15 +308,17 @@ def plot_regeneration_diagnostics(
         "max_chip_eff_mm": _finite_or_nan(np.nanmax(max_chip_eff)) if np.any(np.isfinite(max_chip_eff)) else float("nan"),
         "max_chip_raw_mm": _finite_or_nan(np.nanmax(max_chip_raw)) if np.any(np.isfinite(max_chip_raw)) else float("nan"),
         "max_abs_Fz_total_N": _finite_or_nan(np.nanmax(np.abs(Fz))) if np.any(np.isfinite(Fz)) else float("nan"),
+        "delay_available_steps": int(np.count_nonzero(available)),
+        "max_abs_regen_chip_mm": float(np.max(actual_chip_increment)),
         "regeneration_active_steps": int(np.count_nonzero(regen_active)),
         "first_regeneration_time_s": first_regen_time,
         "final_state_history_len": int(state_hist_len[-1]) if state_hist_len.size and np.isfinite(state_hist_len[-1]) else 0,
         "final_kinematic_history_len": int(kin_hist_len[-1]) if kin_hist_len.size and np.isfinite(kin_hist_len[-1]) else 0,
-        "first_instability_time_s": float(times[unstable_idx]) if unstable_idx is not None else float("nan"),
-        "instability_detected_from_w_limit": bool(unstable_idx is not None),
+        "first_displacement_limit_time_s": float(times[unstable_idx]) if unstable_idx is not None else float("nan"),
+        "displacement_limit_exceeded": bool(unstable_idx is not None),
     })
 
-    fig, axes = plt.subplots(5, 1, figsize=(10, 13), sharex=True)
+    fig, axes = plt.subplots(6, 1, figsize=(10, 15), sharex=True)
 
     axes[0].plot(times, max_abs_w, lw=1.4, label="max |w_sensor|")
     if w_limit is not None and np.isfinite(w_limit):
@@ -400,6 +337,7 @@ def plot_regeneration_diagnostics(
 
     axes[2].plot(times, max_chip_raw, lw=1.2, label="max raw chip h")
     axes[2].plot(times, max_chip_eff, lw=1.2, label="max effective chip h_eff")
+    axes[2].plot(times, actual_chip_increment, label="max |regenerative chip increment|")
     axes[2].set_ylabel("chip (mm)")
     axes[2].legend(loc="best")
     axes[2].grid(True, alpha=0.3)
@@ -410,13 +348,19 @@ def plot_regeneration_diagnostics(
     axes[3].grid(True, alpha=0.3)
 
     axes[4].plot(times, tau, lw=1.2, label="tooth delay τ")
-    axes[4].plot(times, engaged, lw=1.0, label="engaged teeth")
-    axes[4].plot(times, state_hist_len, lw=1.0, label="state history length")
-    axes[4].plot(times, kin_hist_len, lw=1.0, label="kinematic history length")
-    axes[4].set_xlabel("Time (s)")
-    axes[4].set_ylabel("diagnostics")
+    axes[4].plot(times, _diag_series(diags, "tau_instantaneous_s"), "--", label="instantaneous period")
+    axes[4].set_ylabel("delay (s)")
     axes[4].legend(loc="best", ncol=2)
     axes[4].grid(True, alpha=0.3)
+    axes[5].plot(times, state_hist_len, label="state history length")
+    axes[5].plot(times, kin_hist_len, label="kinematic history length")
+    tooth_axis = axes[5].twinx()
+    tooth_axis.plot(times, engaged, color="tab:green", label="engaged teeth")
+    tooth_axis.set_ylabel("teeth")
+    tooth_axis.legend(loc="upper right")
+    axes[5].set(xlabel="Time (s)", ylabel="history entries")
+    axes[5].legend(loc="upper left")
+    axes[5].grid(True, alpha=0.3)
 
     if np.isfinite(first_regen_time):
         for ax in axes:
@@ -621,8 +565,8 @@ def main() -> None:
     # control step). This keeps the RK4 substep below the minimum one-tooth
     # regenerative delay at omega_max by default, so a random policy sampling
     # high spindle speed does not crash with a regenerative-delay RuntimeError.
-    parser.add_argument("--dt", type=float, default=0.0001, help="RK4 integration substep [s].")
-    parser.add_argument("--n-substeps", type=int, default=5, help="Number of RK4 substeps per environment/control step.")
+    parser.add_argument("--dt", type=float, default=DEFAULT_ENV_DT, help="RK4 integration substep [s].")
+    parser.add_argument("--n-substeps", type=int, default=DEFAULT_ENV_N_SUBSTEPS, help="Number of RK4 substeps per environment/control step.")
     parser.add_argument(
         "--max-episode-steps",
         type=int,
@@ -811,7 +755,7 @@ def main() -> None:
     print("  first regeneration time [s]:", regen_summary.get("first_regeneration_time_s"))
     print("  max ||delta_rel|| [mm]:", regen_summary.get("max_delta_rel_norm_mm"))
     print("  max |w_sensor| [m]:", regen_summary.get("max_abs_w_sensor_m"))
-    print("  instability detected by w_limit:", regen_summary.get("instability_detected_from_w_limit"))
+    print("  displacement limit exceeded:", regen_summary.get("displacement_limit_exceeded"))
     if rollout["reward_terms"]:
         print("Last-step reward terms:", rollout["reward_terms"][-1])
 

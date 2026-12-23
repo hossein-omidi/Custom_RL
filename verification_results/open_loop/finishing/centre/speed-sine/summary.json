@@ -1,0 +1,97 @@
+{
+  "profile": "speed-sine",
+  "operation": "finishing",
+  "contact_model": "centre",
+  "dt_s": 0.0001,
+  "command_dt_s": 0.001,
+  "requested_horizon_s": 0.16,
+  "end_s": 0.16,
+  "stop_reason": "horizon",
+  "max_abs_sensor_m": 0.00034614300728963654,
+  "peak_per_sensor_m": [
+    0.0003348689046507885,
+    0.00034614300728963654
+  ],
+  "rms_per_sensor_m": [
+    0.0002393114285504333,
+    0.00017525297731918425
+  ],
+  "max_abs_Fz_N": 95.94430716131724,
+  "max_abs_regen_chip_mm": 0.24730361497247383,
+  "first_delay_available_s": 0.0142,
+  "max_phase_residual_rad": 8.881784197001252e-15,
+  "max_delay_vs_instantaneous_s": 0.0016845936340925492,
+  "max_buffer_entries": 377,
+  "natural_frequencies_hz": [
+    17.016484885437283,
+    41.15795841940387,
+    103.7928425268593,
+    133.13860720064457,
+    150.41769288217262,
+    263.49580257592476
+  ],
+  "sensor_points_m": [
+    [
+      0.83,
+      0.2
+    ],
+    [
+      0.83,
+      0.83
+    ]
+  ],
+  "w_limit_m": 0.003,
+  "teeth": 4,
+  "cutter_diameter_mm": 63.0,
+  "feed_mm_per_tooth": 0.2,
+  "radial_immersion_mm": 28.0,
+  "damping": [
+    0.02,
+    0.02,
+    0.02,
+    0.02,
+    0.02,
+    0.02
+  ],
+  "x_start_m": 1.0,
+  "y_m": 0.2,
+  "depth_min_mm": 0.4,
+  "depth_max_mm": 0.4,
+  "rpm_min": 1000.0,
+  "rpm_max": 2000.0,
+  "applied_depth_range_mm": [
+    0.4,
+    0.4
+  ],
+  "applied_rpm_range": [
+    999.9999999999998,
+    1999.9999999999998
+  ],
+  "seed": 1,
+  "initial_mode": 1,
+  "perturbation_m": 1e-08,
+  "free_amplitude_m": 1e-05,
+  "modulation_hz": 10,
+  "step_time_s": 0.08,
+  "rms_window_s": 0.02,
+  "spectrum": {
+    "status": "time-frequency",
+    "bin_hz": 9.765625,
+    "window_s": 0.1024,
+    "nyquist_hz": 5000.0
+  },
+  "spatial": {
+    "grid_n": 25,
+    "sampled_peak_m": 0.0004943701402062517,
+    "peak_time_s": 0.0347
+  },
+  "paired": {
+    "common_end_s": 0.16,
+    "paired_stop": "horizon",
+    "growth_start_s": 0.0142,
+    "growth_ratio": 0.15840675914836622,
+    "growth_rate_per_s": -15.775591858912742,
+    "early_rms_m": 7.840063292889075e-09,
+    "late_rms_m": 1.2419190177446267e-09
+  }
+}
