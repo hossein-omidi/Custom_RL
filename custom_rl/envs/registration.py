@@ -14,7 +14,7 @@ from custom_rl.plants.plate import (
     rpm_to_omega,
 )
 from custom_rl.rewards.plate_rewards import get_plate_reward
-#salam
+
 
 # Default dirs for train/eval/plot
 DEFAULT_LOG_DIR = "logs/ppo_plate"
@@ -232,6 +232,7 @@ def make_plate_env(**kwargs: Any) -> ODEControlEnv:
         "Kae",
         "milling_mode",
         "theta0",
+        "contact_model",
         "use_process_damping",
         "Ksp",
         "mu",

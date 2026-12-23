@@ -1,11 +1,4 @@
-"""Generic Gymnasium environment for ODE control plants.
-
-This version is compatible with the face-milling regenerative force module.
-The environment is still generic, but when the plant dynamics is backed by
-``f_nonlinear2_face_milling`` it passes the force module to the RK4 integrator
-as ``history_module``. This keeps the regenerative delay history clean: RK4
-stage states are rolled back and only accepted states are committed.
-"""
+"""Gymnasium ODE and accepted-history face milling environment."""
 
 from __future__ import annotations
 
@@ -73,12 +66,9 @@ class ODEControlEnv(gym.Env):
         obs_noise_std:
             Standard deviation of noise on normalized sensor channels; cutter-path coordinates remain noise-free.
         history_module:
-            Optional explicit regenerative-history module. For face milling this
-            should be ``custom_rl.plants.f_nonlinear2_face_milling``. If omitted,
-            the environment tries to detect it from ``plant.dynamics``.
+            Use plant.history_module or leave unset for automatic discovery.
         auto_history_module:
-            If True, automatically detect the face-milling force module from the
-            plant's dynamics method globals.
+            Resolve the history from the plant instance.
         """
         super().__init__()
         self.plant = plant
@@ -91,6 +81,12 @@ class ODEControlEnv(gym.Env):
         self.obs_noise_std = float(obs_noise_std)
         self.history_module = history_module
         self.auto_history_module = bool(auto_history_module)
+        owned = getattr(self.plant, "history_module", None)
+        if owned is not None and hasattr(owned, "min_delay"):
+            if self._get_history_module() is not owned:
+                raise ValueError("Face milling requires its own history")
+            if not 0 < self.dt < owned.min_delay:
+                raise ValueError("Invalid timestep for regenerative delay")
 
         if not np.isfinite(self.process_noise_std) or self.process_noise_std < 0.0:
             raise ValueError("process_noise_std must be finite and non-negative.")
@@ -132,20 +128,6 @@ class ODEControlEnv(gym.Env):
             if self._looks_like_face_milling_history_module(module):
                 return module
 
-        # Robust fallback: PlatePlant.dynamics imports the force module as the
-        # global name ``f_nonlinear2``. Detect only the face-milling module.
-        dynamics = getattr(self.plant, "dynamics", None)
-        globals_dict = None
-        if hasattr(dynamics, "__func__"):
-            globals_dict = getattr(dynamics.__func__, "__globals__", None)
-        elif hasattr(dynamics, "__globals__"):
-            globals_dict = getattr(dynamics, "__globals__", None)
-
-        if isinstance(globals_dict, dict):
-            module = globals_dict.get("f_nonlinear2")
-            if self._looks_like_face_milling_history_module(module):
-                return module
-
         return None
 
     @staticmethod
@@ -165,9 +147,11 @@ class ODEControlEnv(gym.Env):
             return
         hist = getattr(history_module, "_state_history")
         if not isinstance(hist, list) or len(hist) == 0:
-            return
+            raise RuntimeError("Missing endpoint for process disturbance")
         t_last = float(hist[-1][0])
-        if abs(t_last - float(t)) < 1e-10:
+        if abs(t_last - float(t)) >= 1e-10:
+            raise RuntimeError("Disturbance history time mismatch")
+        else:
             hist[-1] = (t_last, np.asarray(x, dtype=np.float64).reshape(-1).copy())
 
     # ------------------------------------------------------------------
@@ -185,9 +169,7 @@ class ODEControlEnv(gym.Env):
         }
 
         if hasattr(self.plant, "modal_to_physical"):
-            w_sensor, wdot_sensor = self.plant.modal_to_physical(
-                self._state, clip=False
-            )
+            w_sensor, wdot_sensor = self.plant.modal_to_physical(self._state, clip=False)
             info["w_sensor"] = w_sensor
             info["wdot_sensor"] = wdot_sensor
 
@@ -225,18 +207,18 @@ class ODEControlEnv(gym.Env):
         info = dict(info)
         info["x_modal"] = self._state.copy()
         if hasattr(self.plant, "modal_to_physical"):
-            w_sensor, wdot_sensor = self.plant.modal_to_physical(
-                self._state, clip=False
-            )
+            w_sensor, wdot_sensor = self.plant.modal_to_physical(self._state, clip=False)
             info["w_sensor"] = w_sensor
             info["wdot_sensor"] = wdot_sensor
 
         return obs, info
 
-    def step(
-        self, action: np.ndarray
-    ) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
+    def step(self, action: np.ndarray) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
         action = np.asarray(action, dtype=np.float64).reshape(-1)
+        if isinstance(self.action_space, spaces.Box) and action.shape != self.action_space.shape:
+            raise ValueError("Wrong action dimension")
+        if not np.isfinite(action).all():
+            raise ValueError("Nonfinite action")
         action = self._clamp_action(action)
 
         if hasattr(self.plant, "bind_rng"):
@@ -268,11 +250,11 @@ class ODEControlEnv(gym.Env):
         # Optional process noise. If used, synchronize the last accepted history
         # state so the regenerative model sees the same state as the environment.
         if self.process_noise_std > 0.0:
-            self._state = (
-                self._state
-                + self.process_noise_std
-                * self.np_random.standard_normal(self._state.shape)
+            self._state = self._state + self.process_noise_std * self.np_random.standard_normal(
+                self._state.shape
             )
+            if not np.isfinite(self._state).all():
+                raise FloatingPointError("Invalid disturbed state")
             self._replace_last_history_state(history_module, self._t, self._state)
 
         if hasattr(self.plant, "end_step"):
@@ -280,9 +262,7 @@ class ODEControlEnv(gym.Env):
 
         self._step_count += 1
 
-        terminated, truncated_term, term_info = self.plant.termination(
-            self._t, self._state
-        )
+        terminated, truncated_term, term_info = self.plant.termination(self._t, self._state)
         truncated_time = self._step_count >= self.max_episode_steps
         truncated = bool(truncated_term or truncated_time)
 
@@ -320,6 +300,8 @@ class ODEControlEnv(gym.Env):
     def _clip_obs(self, obs: np.ndarray) -> np.ndarray:
         """Clip observation to observation_space bounds for Gymnasium compliance."""
         obs = np.asarray(obs, dtype=np.float64)
+        if not np.isfinite(obs).all():
+            raise FloatingPointError("Invalid observation")
         if isinstance(self.observation_space, spaces.Box):
             low = np.asarray(self.observation_space.low, dtype=np.float64)
             high = np.asarray(self.observation_space.high, dtype=np.float64)
@@ -344,8 +326,7 @@ class ODEControlEnv(gym.Env):
 
         noisy_obs = obs.copy()
         if sensor_channels:
-            noisy_obs[:sensor_channels] += (
-                self.obs_noise_std
-                * self.np_random.standard_normal(sensor_channels)
+            noisy_obs[:sensor_channels] += self.obs_noise_std * self.np_random.standard_normal(
+                sensor_channels
             )
         return noisy_obs

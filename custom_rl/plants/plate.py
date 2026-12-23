@@ -28,18 +28,10 @@ import numpy as np
 from gymnasium import spaces
 
 from custom_rl.plants.base import ODEPlant
-from custom_rl.plants import f_nonlinear2_face_milling as f_nonlinear2
-from custom_rl.plants.compute_mode_shapes_updated import (
-    build_mode_shape_matrix,
-    compute_mode_shapes,
-)
-from custom_rl.plants.compute_natural_frequencies_updated import (
-    compute_natural_frequencies,
-)
-from custom_rl.plants.compute_nonlinear_stiffness_updated import (
-    compute_nonlinear_stiffness,
-)
-
+from custom_rl.plants.f_nonlinear2_face_milling import FaceMilling
+from custom_rl.plants.compute_mode_shapes_updated import build_mode_shape_matrix
+from custom_rl.plants.ritz_plate import component, shapes, structural_data
+from functools import partial
 
 # ---------------------------------------------------------------------------
 # Default sensor/observation locations [m].
@@ -144,8 +136,6 @@ def estimate_training_episode_steps(
     )
 
 
-
-
 def _trapz_compat(y, x, *, axis: int):
     """NumPy-version-safe trapezoidal integration.
 
@@ -158,6 +148,7 @@ def _trapz_compat(y, x, *, axis: int):
     if trapezoid is not None:
         return trapezoid(y, x=x, axis=axis)
     return np.trapz(y, x=x, axis=axis)
+
 
 def compute_modal_mass_vector(
     W_mn,
@@ -192,13 +183,15 @@ def compute_modal_mass_vector(
     for m in range(m_max):
         for n in range(n_max):
             W = np.asarray(W_mn[m][n](X, Y), dtype=np.float64)
-            W = np.nan_to_num(W, nan=0.0, posinf=0.0, neginf=0.0)
+            if not np.isfinite(W).all():
+                raise ValueError("Invalid mode shape")
             integrand = rho_areal * W * W
             int_y = _trapz_compat(integrand, ys, axis=1)
             masses[k] = float(_trapz_compat(int_y, xs, axis=0))
             k += 1
 
-    masses = np.nan_to_num(masses, nan=0.0, posinf=0.0, neginf=0.0)
+    if not np.isfinite(masses).all():
+        raise ValueError("Invalid modal mass")
     masses = np.where(masses > 1e-18, masses, 1e-18)
     return masses
 
@@ -298,10 +291,16 @@ class PlatePlant(ODEPlant):
         initial_etad_std: float = 0.0,
         stiffness_grid_points: int = 100,
         modal_damping_ratio: float = 0.02,
+        contact_model: str = "centre",
     ):
         # ------------------------------------------------------------------
         # Basic structural parameters
         # ------------------------------------------------------------------
+        if contact_model not in ("centre", "point_insert"):
+            raise ValueError("contact_model must be centre or point_insert")
+        if contact_model == "point_insert" and (use_process_damping or force_projection_mode != "z"):
+            raise ValueError("Point inserts require axial projection without process damping")
+        self.contact_model = contact_model
         self.N = int(N)
         self.L1 = float(L1)
         self.L2 = float(L2)
@@ -310,9 +309,7 @@ class PlatePlant(ODEPlant):
         self.nu = float(nu)
         self.rho = float(rho)
         self.rho_type = str(rho_type)
-        self.rho_areal, self.rho_interpreted_as = _resolve_areal_mass(
-            self.rho, self.h, self.rho_type
-        )
+        self.rho_areal, self.rho_interpreted_as = _resolve_areal_mass(self.rho, self.h, self.rho_type)
 
         self.m_max = int(m_max)
         self.n_max = int(n_max)
@@ -328,7 +325,7 @@ class PlatePlant(ODEPlant):
                 "or update the force module path function before using a y-clamped model."
             )
 
-        if self.N <= 0 or self.K <= 0:
+        if self.N <= 0 or min(self.m_max, self.n_max) <= 0:
             raise ValueError("N, m_max, and n_max must be positive.")
 
         # ------------------------------------------------------------------
@@ -365,6 +362,17 @@ class PlatePlant(ODEPlant):
 
         self.D_mm = float(D_mm)
         self.feed_per_tooth_mm = float(feed_per_tooth_mm)
+        if not (
+            0 <= self.ap_min <= self.ap_max
+            and 0 <= self.ae_min <= self.ae_max
+            and 0 <= self.ae_default <= self.D_mm
+            and self.D_mm > 0
+            and self.feed_per_tooth_mm > 0
+            and np.isfinite([self.ap_max, self.ae_max, self.D_mm, self.feed_per_tooth_mm]).all()
+        ):
+            raise ValueError("Invalid cut dimensions or feed per tooth")
+        if self.control_ae and self.ae_max > self.D_mm:
+            raise ValueError("Controlled radial immersion exceeds diameter")
         self.cf = self.feed_per_tooth_mm  # compatibility alias: cf = ft [mm/tooth]
 
         self.gamma_L = float(np.deg2rad(gamma_L_deg))
@@ -386,9 +394,7 @@ class PlatePlant(ODEPlant):
         self.Ksp = None if Ksp is None else float(Ksp)
         self.mu = float(mu)
         self.VB = float(VB)
-        self.lambda_L = (
-            None if lambda_L_deg is None else float(np.deg2rad(lambda_L_deg))
-        )
+        self.lambda_L = None if lambda_L_deg is None else float(np.deg2rad(lambda_L_deg))
         self.force_projection_mode = str(force_projection_mode).lower().strip()
 
         # ------------------------------------------------------------------
@@ -460,30 +466,24 @@ class PlatePlant(ODEPlant):
         self._step_acceleration_disturbance = np.zeros(self.K, dtype=np.float64)
 
         # Explicit regenerative-history module handle.  ODEControlEnv can use
-        # this to pass history_module=f_nonlinear2_face_milling into RK4.
-        self.history_module = f_nonlinear2
-        self.dynamics_history_module = f_nonlinear2
-        self.force_module = f_nonlinear2
-        self.face_milling_force_module = f_nonlinear2
+        # this to pass the owned history into RK4.
+        if not 0 < self.omega_min <= self.omega_max or not np.isfinite(self.omega_max):
+            raise ValueError("Invalid spindle limits")
+        self.history_module = FaceMilling(self.omega_min, self.omega_max, self.N)
+        self.dynamics_history_module = self.force_module = self.face_milling_force_module = (
+            self.history_module
+        )
 
         # Full physical action bounds [omega, ap] or [omega, ap, ae].  These are
         # kept full-width regardless of which entries are RL-controlled, so that
         # physical_action_bounds()/metadata and the physical action logged during
         # evaluation always describe [omega, ap(, ae)] consistently.
         if self.control_ae:
-            self.u_phys_low = np.array(
-                [self.omega_min, self.ap_min, self.ae_min], dtype=np.float64
-            )
-            self.u_phys_high = np.array(
-                [self.omega_max, self.ap_max, self.ae_max], dtype=np.float64
-            )
+            self.u_phys_low = np.array([self.omega_min, self.ap_min, self.ae_min], dtype=np.float64)
+            self.u_phys_high = np.array([self.omega_max, self.ap_max, self.ae_max], dtype=np.float64)
         else:
-            self.u_phys_low = np.array(
-                [self.omega_min, self.ap_min], dtype=np.float64
-            )
-            self.u_phys_high = np.array(
-                [self.omega_max, self.ap_max], dtype=np.float64
-            )
+            self.u_phys_low = np.array([self.omega_min, self.ap_min], dtype=np.float64)
+            self.u_phys_high = np.array([self.omega_max, self.ap_max], dtype=np.float64)
 
         # Controlled-action layout for the normalized RL action.  omega is always
         # controlled; ap only if control_ap; ae only if control_ae.  These bounds
@@ -508,16 +508,9 @@ class PlatePlant(ODEPlant):
         self.action_dim = int(self._ctrl_low.size)
 
         # Straight x-pass reference timeline, used for diagnostics and y path.
-        pass_duration = estimate_pass_duration(
-            self.L1, self.feed_per_tooth_mm, self.N, self.omega_min
-        )
+        pass_duration = estimate_pass_duration(self.L1, self.feed_per_tooth_mm, self.N, self.omega_min)
         self.t_original = np.arange(0.0, pass_duration * 1.1, 0.02, dtype=np.float64)
-        feed_slow = (
-            (self.feed_per_tooth_mm / 1000.0)
-            * self.N
-            * self.omega_min
-            / (2.0 * np.pi)
-        )
+        feed_slow = (self.feed_per_tooth_mm / 1000.0) * self.N * self.omega_min / (2.0 * np.pi)
         self.x_traj = np.clip(
             self.L1 - feed_slow * self.t_original - self.x0_cutter,
             0.0,
@@ -528,157 +521,97 @@ class PlatePlant(ODEPlant):
         # ------------------------------------------------------------------
         # Structural mode shapes, frequencies, nonlinear stiffness
         # ------------------------------------------------------------------
-        W_mn, V_mn = compute_mode_shapes(
-            self.L1,
-            self.L2,
-            self.h,
-            self.m_max,
-            self.n_max,
-            clamped_axis=self.mode_clamped_axis,
-        )
-        self.W_mn = W_mn
-        self.V_mn = V_mn
-
-        # True modal mass vector: M_k = ∫∫ rho_areal * W_k(x,y)^2 dxdy.
-        # For the current normalized analytical shapes this is numerically close
-        # to total plate mass for each mode, but using a vector is the rigorous
-        # modal-coordinate formulation and works for non-normalized shapes too.
-        self.M_modal = compute_modal_mass_vector(
-            W_mn,
-            self.L1,
-            self.L2,
-            self.rho_areal,
-            self.m_max,
-            self.n_max,
-            grid_points=max(int(stiffness_grid_points), 151),
-        )
+        # The legacy grid indexes ascending eigenpairs in row-major order.
+        # stiffness_grid_points remains accepted for old configuration files.
+        omega, V, H = structural_data(self.E, self.nu, self.h, self.L1, self.L2, self.rho_areal, self.K)
+        self.omega_vec = omega.copy()
+        self.membrane_H = H
+        self.mode_vector = partial(shapes, V, self.L1, self.L2)
+        self.W_mn = [
+            [partial(component, self.mode_vector, i * self.n_max + j) for j in range(self.n_max)]
+            for i in range(self.m_max)
+        ]
+        self.V_mn = None
         self.total_mass = self.L1 * self.L2 * self.rho_areal
-
-        self.Phi = build_mode_shape_matrix(
-            W_mn,
-            self.sensor_points,
-            self.m_max,
-            self.n_max,
-        )
-
-        omega_result = compute_natural_frequencies(
-            self.E,
-            self.nu,
-            self.rho,
-            self.h,
-            self.L1,
-            self.L2,
-            self.m_max,
-            self.n_max,
-            rho_type=self.rho_type,
-            return_info=True,
-        )
-        omega_mn, omega_info = omega_result
-        self.frequency_info = omega_info
-
-        lambda_mn, lambda_prime_mn = compute_nonlinear_stiffness(
-            self.E,
-            self.nu,
-            self.h,
-            self.L1,
-            self.L2,
-            W_mn,
-            V_mn,
-            self.m_max,
-            self.n_max,
-            grid_points=stiffness_grid_points,
-        )
-        self.lambda_prime_mn = lambda_prime_mn
-
-        # Preserve the original ordering convention used by f_nonlinear2:
-        # for m in range(m_max): for n in range(n_max)
-        omega_vec = np.asarray(omega_mn.reshape(self.K), dtype=np.float64)
-        lambda_structural_vec = np.asarray(lambda_mn.reshape(self.K), dtype=np.float64)
-
-        # Unit-consistency fix:
-        # compute_nonlinear_stiffness returns structural cubic coefficients K3_k
-        # with force scaling. f_nonlinear2 integrates an acceleration equation,
-        # so the cubic term must be mass-normalized exactly like the cutting
-        # force projection Fk = Q_k / M_k.
-        modal_mass_safe = np.maximum(np.asarray(self.M_modal, dtype=np.float64), 1e-18)
-        lambda_vec = lambda_structural_vec / modal_mass_safe
-        zeta_vec = self.modal_damping_ratio * np.ones(self.K, dtype=np.float64)
-
-        self.omega_vec = omega_vec
-        self.lambda_structural_vec = lambda_structural_vec
-        self.lambda_vec = lambda_vec
-        self.zeta_vec = zeta_vec
-
+        self.M_modal = np.full(self.K, self.total_mass)
+        self.frequency_info = dict(method="CFFF Ritz", order=V.shape[0], units="rad/s")
+        self.Phi = build_mode_shape_matrix(self.W_mn, self.sensor_points, self.m_max, self.n_max)
+        self.lambda_prime_mn = np.zeros((self.m_max, self.n_max))
+        # Compatibility only. Pure-mode terms of the coupled energy gradient.
+        self.lambda_structural_vec = 2 * H.diagonal()[:: self.K + 1]
+        self.lambda_vec = self.lambda_structural_vec / self.M_modal
+        self.zeta_vec = np.full(self.K, self.modal_damping_ratio)
+        self.force_module.mode_vector = self.mode_vector
+        self.force_module.membrane_H = H
         self._initialize_face_milling_dynamics_module()
 
     # ------------------------------------------------------------------
-    # Module/global synchronization
+    # Instance configuration
     # ------------------------------------------------------------------
     def _initialize_face_milling_dynamics_module(self) -> None:
         """Push all structural and face-milling parameters into the dynamics module."""
-        f_nonlinear2.m_max = self.m_max
-        f_nonlinear2.n_max = self.n_max
-        f_nonlinear2.N = self.N
-        f_nonlinear2.K = self.K
+        self.force_module.m_max = self.m_max
+        self.force_module.n_max = self.n_max
+        self.force_module.N = self.N
+        self.force_module.K = self.K
 
-        f_nonlinear2.zeta_vec = self.zeta_vec
-        f_nonlinear2.lambda_vec = self.lambda_vec
-        f_nonlinear2.omega_vec = self.omega_vec
+        self.force_module.zeta_vec = self.zeta_vec
+        self.force_module.lambda_vec = self.lambda_vec
+        self.force_module.omega_vec = self.omega_vec
 
-        f_nonlinear2.W_mn = self.W_mn
-        f_nonlinear2.W_mn_x = None
-        f_nonlinear2.W_mn_y = None
-        f_nonlinear2.W_mn_z = None
-        f_nonlinear2.M_modal = self.M_modal
+        self.force_module.W_mn = self.W_mn
+        self.force_module.W_mn_x = None
+        self.force_module.W_mn_y = None
+        self.force_module.W_mn_z = None
+        self.force_module.M_modal = self.M_modal
 
-        f_nonlinear2.L1 = self.L1
-        f_nonlinear2.L2 = self.L2
-        f_nonlinear2.x0_cutter = self.x0_cutter
-        f_nonlinear2.y_cutter = self.y_cutter
+        self.force_module.L1 = self.L1
+        self.force_module.L2 = self.L2
+        self.force_module.x0_cutter = self.x0_cutter
+        self.force_module.y_cutter = self.y_cutter
 
-        f_nonlinear2.cf = self.feed_per_tooth_mm
-        f_nonlinear2.ACTION_OMEGA_UNIT = "rad/s"
+        self.force_module.cf = self.feed_per_tooth_mm
+        self.force_module.ACTION_OMEGA_UNIT = "rad/s"
 
-        f_nonlinear2.D_mm = self.D_mm
-        f_nonlinear2.ae_default_mm = self.ae_default
-        f_nonlinear2.gamma_L = self.gamma_L
-        f_nonlinear2.gamma_r = self.gamma_r
-        f_nonlinear2.gamma_a = self.gamma_a
-        f_nonlinear2.eta_c = self.eta_c
+        self.force_module.D_mm = self.D_mm
+        self.force_module.ae_default_mm = self.ae_default
+        self.force_module.gamma_L = self.gamma_L
+        self.force_module.gamma_r = self.gamma_r
+        self.force_module.gamma_a = self.gamma_a
+        self.force_module.eta_c = self.eta_c
 
-        f_nonlinear2.Kt = self.Kt
-        f_nonlinear2.Kr = self.Kr
-        f_nonlinear2.Ka = self.Ka
-        f_nonlinear2.Kte = self.Kte
-        f_nonlinear2.Kre = self.Kre
-        f_nonlinear2.Kae = self.Kae
+        self.force_module.Kt = self.Kt
+        self.force_module.Kr = self.Kr
+        self.force_module.Ka = self.Ka
+        self.force_module.Kte = self.Kte
+        self.force_module.Kre = self.Kre
+        self.force_module.Kae = self.Kae
 
-        f_nonlinear2.milling_mode = self.milling_mode
-        f_nonlinear2.theta0 = self.theta0
+        self.force_module.milling_mode = self.milling_mode
+        self.force_module.theta0 = self.theta0
+        self.force_module.contact_model = self.contact_model
 
-        f_nonlinear2.USE_PROCESS_DAMPING = self.use_process_damping
-        f_nonlinear2.Ksp = self.Ksp
-        f_nonlinear2.mu = self.mu
-        f_nonlinear2.VB = self.VB
-        f_nonlinear2.lambda_L = self.lambda_L
-        f_nonlinear2.FORCE_PROJECTION_MODE = self.force_projection_mode
+        self.force_module.USE_PROCESS_DAMPING = self.use_process_damping
+        self.force_module.Ksp = self.Ksp
+        self.force_module.mu = self.mu
+        self.force_module.VB = self.VB
+        self.force_module.lambda_L = self.lambda_L
+        self.force_module.FORCE_PROJECTION_MODE = self.force_projection_mode
 
         # The scalar W_mn projection represents transverse/axial plate bending.
-        f_nonlinear2.MODAL_DISPLACEMENT_TO_MM = 1000.0
-        f_nonlinear2.USE_DELAYED_CUTTER_POSITION_FOR_REGEN = True
-        f_nonlinear2.EDGE_FORCE_WHEN_ZERO_CHIP = False
+        self.force_module.MODAL_DISPLACEMENT_TO_MM = 1000.0
+        self.force_module.USE_DELAYED_CUTTER_POSITION_FOR_REGEN = True
+        self.force_module.EDGE_FORCE_WHEN_ZERO_CHIP = False
 
         # Use accepted feed distance/spindle phase rather than omega*t. This is
         # important when the RL policy changes omega during an episode.
-        if hasattr(f_nonlinear2, "USE_ACCEPTED_PATH_KINEMATICS"):
-            f_nonlinear2.USE_ACCEPTED_PATH_KINEMATICS = True
 
     def _sync_face_milling_geometry(self) -> None:
         """Synchronize pass-line geometry with the force module."""
-        f_nonlinear2.y_cutter = self.y_cutter
-        f_nonlinear2.x0_cutter = self.x0_cutter
-        f_nonlinear2.L1 = self.L1
-        f_nonlinear2.L2 = self.L2
+        self.force_module.y_cutter = self.y_cutter
+        self.force_module.x0_cutter = self.x0_cutter
+        self.force_module.L1 = self.L1
+        self.force_module.L2 = self.L2
 
     def set_milling_line_y(self, y_m: float) -> None:
         """Set the constant y-location of the straight x-direction face-milling pass."""
@@ -705,13 +638,12 @@ class PlatePlant(ODEPlant):
 
     def _sync_accepted_kinematics_to_force_module(self, t: float, *, append: bool = True) -> None:
         """Push accepted feed distance and spindle phase into the force module."""
-        if hasattr(f_nonlinear2, "set_accepted_kinematic_state"):
-            f_nonlinear2.set_accepted_kinematic_state(
-                float(t),
-                float(self._feed_distance_m),
-                float(self._spindle_phase_rad),
-                append=append,
-            )
+        self.force_module.set_accepted_kinematic_state(
+            float(t),
+            float(self._feed_distance_m),
+            float(self._spindle_phase_rad),
+            append=append,
+        )
 
     def begin_step(self, t: float, u: np.ndarray) -> None:
         """Prepare continuous path/phase kinematics and sample this env-step disturbance.
@@ -724,8 +656,8 @@ class PlatePlant(ODEPlant):
         u_phys = self._scale_action(u)
 
         if self.dynamics_uncertainty_std > 0.0 and self._rng is not None:
-            self._step_acceleration_disturbance = (
-                self.dynamics_uncertainty_std * self._rng.standard_normal(self.K)
+            self._step_acceleration_disturbance = self.dynamics_uncertainty_std * self._rng.standard_normal(
+                self.K
             )
         else:
             self._step_acceleration_disturbance.fill(0.0)
@@ -754,6 +686,10 @@ class PlatePlant(ODEPlant):
         self._last_ac = self._last_ap
         self._last_ae = float(u_phys[2]) if self.control_ae else self.ae_default
         self._sync_accepted_kinematics_to_force_module(float(t), append=True)
+        hist = self.history_module._state_history
+        if not hist or abs(hist[-1][0] - t) > 1e-10:
+            raise RuntimeError("Missing accepted endpoint")
+        self.force_module.last_force_info = self.force_module.force_at(t, hist[-1][1], u_phys)[1]
 
     # ------------------------------------------------------------------
     # Observation wrapper: modal -> physical displacement/velocity
@@ -767,9 +703,7 @@ class PlatePlant(ODEPlant):
         """Map modal coordinates to displacement/velocity at observation points."""
         x_modal = np.asarray(x_modal, dtype=np.float64).reshape(-1)
         if x_modal.size != self.state_dim:
-            raise ValueError(
-                f"Expected modal state shape ({self.state_dim},), got {x_modal.shape}."
-            )
+            raise ValueError(f"Expected modal state shape ({self.state_dim},), got {x_modal.shape}.")
 
         eta = x_modal[0::2]
         eta_dot = x_modal[1::2]
@@ -822,9 +756,9 @@ class PlatePlant(ODEPlant):
         """
         u = np.asarray(u, dtype=np.float64).reshape(-1)
         if u.size != self.action_dim:
-            raise ValueError(
-                f"PlatePlant expects action shape ({self.action_dim},), got {u.shape}."
-            )
+            raise ValueError(f"PlatePlant expects action shape ({self.action_dim},), got {u.shape}.")
+        if not np.isfinite(u).all():
+            raise ValueError("Nonfinite action")
         u = np.clip(u, -1.0, 1.0)
         ctrl = self._ctrl_low + 0.5 * (u + 1.0) * (self._ctrl_high - self._ctrl_low)
 
@@ -838,9 +772,7 @@ class PlatePlant(ODEPlant):
     def dynamics(self, t: float, x: np.ndarray, u: np.ndarray) -> np.ndarray:
         x = np.asarray(x, dtype=np.float64).reshape(-1)
         if x.size != self.state_dim:
-            raise ValueError(
-                f"PlatePlant expects state shape ({self.state_dim},), got {x.shape}."
-            )
+            raise ValueError(f"PlatePlant expects state shape ({self.state_dim},), got {x.shape}.")
 
         u_phys = self._scale_action(u)
         self._last_omega = float(u_phys[0])
@@ -850,7 +782,7 @@ class PlatePlant(ODEPlant):
 
         # If ae is not controlled, pass [omega, ap].  The force module then uses
         # ae_default_mm.  If ae is controlled, pass [omega, ap, ae].
-        x_dot = f_nonlinear2.f_nonlinear2(t, x, u_phys)
+        x_dot = self.force_module.f_nonlinear2(t, x, u_phys)
         x_dot = np.asarray(x_dot, dtype=np.float64).reshape(-1)
 
         if x_dot.size != self.state_dim:
@@ -863,7 +795,9 @@ class PlatePlant(ODEPlant):
             x_dot = x_dot.copy()
             x_dot[1::2] += self._step_acceleration_disturbance
 
-        return np.nan_to_num(x_dot, nan=0.0, posinf=1e8, neginf=-1e8)
+        if not np.isfinite(x_dot).all():
+            raise FloatingPointError("Invalid derivative")
+        return x_dot
 
     # ------------------------------------------------------------------
     # Reset / termination / spaces
@@ -877,6 +811,9 @@ class PlatePlant(ODEPlant):
 
         # 1. Determine the y-location of the milling pass
         # FIX: Removed trailing spaces in dictionary keys to ensure proper matching
+        for key in ("y0", "y_cutter", "ap"):
+            if key in options and not np.isfinite(float(options[key])):
+                raise ValueError(f"Invalid reset parameter {key}")
         if "y0" in options:
             self.set_milling_line_y(float(options["y0"]))
         elif "y_cutter" in options:
@@ -905,19 +842,19 @@ class PlatePlant(ODEPlant):
 
         # 2. Reset force module history and internal kinematic states
         self._step_acceleration_disturbance.fill(0.0)
-        f_nonlinear2.reset_state_history()
+        self.force_module.reset_state_history()
         self._w_violation_streak = 0
         self._last_omega = float(self.omega_min)
         self._last_ap = float(self._episode_ap) if not self.control_ap else float(self.ap_min)
         self._last_ac = self._last_ap  # compatibility alias for old diagnostics
         self._last_ae = float(self.ae_default)
-        
+
         self._feed_distance_m = 0.0
         self._spindle_phase_rad = 0.0
         self._kinematic_step_t0 = 0.0
         self._kinematic_step_feed0_m = 0.0
         self._kinematic_step_phase0_rad = 0.0
-        
+
         self._sync_accepted_kinematics_to_force_module(0.0, append=True)
 
         # 3. Initialize modal state
@@ -953,6 +890,35 @@ class PlatePlant(ODEPlant):
             info["termination_reason"] = "invalid_state"
             return True, False, info
 
+        # 3. Gather kinematic and force diagnostics
+        cutter_x, cutter_y = self.force_module.cutter_point(t, self._last_omega)
+        info["contact_model"] = self.contact_model
+        info["cutter_x"] = float(cutter_x)
+        info["cutter_y"] = float(cutter_y)
+        info["feed_progress"] = float(1.0 - cutter_x / max(self.L1, 1e-12))
+        info["feed_distance_m"] = float(self._feed_distance_m)
+        info["spindle_phase_rad"] = float(self._spindle_phase_rad)
+        info["omega_rad_s"] = float(self._last_omega)
+        info["omega_rpm"] = float(omega_to_rpm(self._last_omega))
+        info["ap_mm"] = float(self._last_ap)
+        info["ac_mm"] = float(self._last_ap)  # backward-compatible alias
+        info["ae_mm"] = float(self._last_ae)
+
+        force_info = getattr(self.force_module, "last_force_info", None)
+        if force_info is not None:
+            info["force_time_s"] = force_info.t
+            info["effective_engagement_mm"] = force_info.ap_mm
+            info["reference_speed_depth_feed_match"] = bool(
+                np.isclose(force_info.ap_mm, 0.4)
+                and np.isclose(force_info.n_rpm, 1000)
+                and np.isclose(force_info.ae_mm, 28)
+                and 0.1 <= force_info.ft_mm <= 0.3
+            )
+            info["F_total_N"] = np.asarray(force_info.F_total_N, dtype=np.float64)
+            info["F_cut_N"] = np.asarray(force_info.F_cut_N, dtype=np.float64)
+            info["mean_chip_mm"] = float(np.mean(force_info.chip_eff_mm))
+            info["max_chip_mm"] = float(np.max(force_info.chip_eff_mm))
+
         # 2. Check physical instability based SOLELY on displacement.
         # A violation must persist for w_limit_grace_steps consecutive checks
         # before terminating (default 1 = immediate, the previous behavior).
@@ -965,29 +931,9 @@ class PlatePlant(ODEPlant):
                 return True, False, info
         else:
             self._w_violation_streak = 0
-        
-        # Note: Velocity termination removed. Displacement is the true physical 
+
+        # Note: Velocity termination removed. Displacement is the true physical
         # limit for machining (chip thickness/tool crash). Velocity is implicitly bounded.
-
-        # 3. Gather kinematic and force diagnostics
-        cutter_x, cutter_y = f_nonlinear2.cutter_point(t, self._last_omega)
-        info["cutter_x"] = float(cutter_x)
-        info["cutter_y"] = float(cutter_y)
-        info["feed_progress"] = float(1.0 - cutter_x / max(self.L1, 1e-12))
-        info["feed_distance_m"] = float(self._feed_distance_m)
-        info["spindle_phase_rad"] = float(self._spindle_phase_rad)
-        info["omega_rad_s"] = float(self._last_omega)
-        info["omega_rpm"] = float(omega_to_rpm(self._last_omega))
-        info["ap_mm"] = float(self._last_ap)
-        info["ac_mm"] = float(self._last_ap)  # backward-compatible alias
-        info["ae_mm"] = float(self._last_ae)
-
-        force_info = getattr(f_nonlinear2, "last_force_info", None)
-        if force_info is not None:
-            info["F_total_N"] = np.asarray(force_info.F_total_N, dtype=np.float64)
-            info["F_cut_N"] = np.asarray(force_info.F_cut_N, dtype=np.float64)
-            info["mean_chip_mm"] = float(np.mean(force_info.chip_eff_mm))
-            info["max_chip_mm"] = float(np.max(force_info.chip_eff_mm))
 
         # 4. Terminate at the configured 90% pass end (default x = 0.1 * L1).
         # This avoids fixture interference and steep mode-shape gradients at x=0.
@@ -1006,12 +952,8 @@ class PlatePlant(ODEPlant):
 
         low[: self.n_sensors] = -self.w_limit / self.w_obs_scale
         high[: self.n_sensors] = self.w_limit / self.w_obs_scale
-        low[self.n_sensors : 2 * self.n_sensors] = (
-            -self.wdot_limit / self.wdot_obs_scale
-        )
-        high[self.n_sensors : 2 * self.n_sensors] = (
-            self.wdot_limit / self.wdot_obs_scale
-        )
+        low[self.n_sensors : 2 * self.n_sensors] = -self.wdot_limit / self.wdot_obs_scale
+        high[self.n_sensors : 2 * self.n_sensors] = self.wdot_limit / self.wdot_obs_scale
 
         # Normalized cutter coordinates [cutter_x/L1, cutter_y/L2].
         low[2 * self.n_sensors :] = 0.0

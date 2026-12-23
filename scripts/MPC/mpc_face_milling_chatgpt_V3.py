@@ -5,7 +5,7 @@ independently validated against the full Gym plant under prescribed step
 and sinusoidal forcing (see validate_model_accuracy.py).
 
 The model retains the exact structural core:
-    ddeta = -2*zeta*wn*v - wn^2*eta - lam*eta^3 + q_f
+    ddeta = -2*zeta*wn*v - wn^2*eta - M^-1 grad(U_mem) + q_f
     q_f = phi * Fz / M_modal
 
 The phase transformation d/dtheta = (1/omega)d/dt is exact.
@@ -88,6 +88,8 @@ class PhasePlant:
     def __init__(self, env: gym.Env, n_modes: int | None = None) -> None:
         base = env.unwrapped
         plant = base.plant
+        if plant.contact_model != "centre":
+            raise ValueError("PhasePlant uses centre projection. Point inserts are for plant sensitivity tests only.")
         self.plant = plant
         self.base = base
         self.control_ap = bool(getattr(plant, "control_ap", True))
@@ -137,6 +139,8 @@ class PhasePlant:
         self.zeta = zeta_full[self.sel]
         self.lam = lam_full[self.sel]
         self.Mm = Mm_full[self.sel]
+        pairs = (self.sel[:, None] * K_full + self.sel).ravel()
+        self.membrane_H = plant.membrane_H[np.ix_(pairs, pairs)]
         self.Phi = Phi_full[:, self.sel]
         self.nS = int(self.Phi.shape[0])
         self.Phi_pinv = np.linalg.pinv(self.Phi)
@@ -277,7 +281,7 @@ class PhasePlant:
                          modal_force_accel: np.ndarray | None = None) -> np.ndarray:
         """Verified retained-mode physical-time acceleration core.
 
-        ddeta = -2*zeta*wn*v - wn^2*eta - lambda*eta^3 + q_external.
+        ddeta = -2*zeta*wn*v - wn^2*eta - M^-1 grad(U_mem) + q_external.
         The phase-domain model uses this same quantity divided by omega.
         """
         eta = np.asarray(eta, dtype=np.float64).reshape(-1)
@@ -288,9 +292,10 @@ class PhasePlant:
              else np.asarray(modal_force_accel, dtype=np.float64).reshape(-1))
         if q.size != self.K:
             raise ValueError(f"Expected modal force acceleration length {self.K}, got {q.size}.")
+        from custom_rl.plants.ritz_plate import restoring
         return (-2.0 * self.zeta * self.wn * v
                 - self.wn**2 * eta
-                - self.lam * eta**3
+                - restoring(self.membrane_H, eta) / self.Mm
                 + q)
 
     # ---- modal acceleration of the prediction model (numpy twin of build_model) ----
@@ -364,8 +369,10 @@ def build_model(pp: PhasePlant, M: int, chip_eps: float,
     qf = phi * (Fz / modal_mass)
     wn = ca.DM(pp.wn.reshape(-1, 1))
     zt = ca.DM(pp.zeta.reshape(-1, 1))
-    lm = ca.DM(pp.lam.reshape(-1, 1))
-    structural_acc = (-2.0 * zt * wn * v - wn**2 * eta - lm * eta**3 + qf)
+    # q tensor q is symmetric. The transpose sum cancels reshape order.
+    S = ca.reshape(ca.mtimes(ca.DM(pp.membrane_H), ca.kron(eta, eta)), K, K)
+    membrane_acc = ca.mtimes(S + S.T, eta) / modal_mass
+    structural_acc = (-2.0 * zt * wn * v - wn**2 * eta - membrane_acc + qf)
 
     # Add model mismatch (used by MHE)
     acc = structural_acc + dF * phi
@@ -1404,7 +1411,8 @@ def verify_delay(pp: PhasePlant, Ms=(16, 20, 24, 32, 40)) -> None:
 
 def _plant_modal_force(pp: PhasePlant, theta: float, xc: float, omega: float, ap: float,
                        eta_full: np.ndarray, eta_del_full: np.ndarray):
-    from custom_rl.plants import f_nonlinear2_face_milling as f2
+    from copy import copy
+    f2 = copy(pp.plant.force_module)
     p = 2.0 * np.pi / pp.N
     tau = p / omega
     t0 = 10.0
