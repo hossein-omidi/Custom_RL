@@ -4,6 +4,11 @@ from statistics import median, mean
 from typing import Any, Iterable
 
 
+def rollout_aligned_interval(transitions: int, rollout_size: int) -> int:
+    """Round a positive transition count up to a complete PPO rollout."""
+    return ((transitions + rollout_size - 1) // rollout_size) * rollout_size
+
+
 def summarize_reliability_episodes(episodes: Iterable[dict[str, Any]]) -> dict[str, float]:
     rows = list(episodes)
     if not rows:
@@ -12,6 +17,7 @@ def summarize_reliability_episodes(episodes: Iterable[dict[str, Any]]) -> dict[s
     completed = [r for r in rows if bool(r.get("pass_completed", False))]
     completed_returns = [float(r["return"]) for r in completed]
     completed_productivity = [float(r.get("productivity_reward_sum", 0.0)) for r in completed]
+    completed_volume = [float(r["nominal_removed_volume_mm3"]) for r in completed if "nominal_removed_volume_mm3" in r]
     return {
         "n_episodes": float(n),
         "completed_episodes": float(len(completed)),
@@ -20,23 +26,23 @@ def summarize_reliability_episodes(episodes: Iterable[dict[str, Any]]) -> dict[s
         "truncation_rate": float(sum(bool(r.get("truncated", False)) for r in rows) / n),
         "median_completed_return": float(median(completed_returns)) if completed_returns else 0.0,
         "median_completed_productivity": float(median(completed_productivity)) if completed_productivity else 0.0,
+        "median_completed_volume_mm3": float(median(completed_volume)) if completed_volume else 0.0,
         "median_progress": float(median(float(r.get("final_progress", 0.0)) for r in rows)),
         "mean_return": float(mean(float(r["return"]) for r in rows)),
         "mean_max_displacement_m": float(mean(float(r.get("max_displacement_m", 0.0)) for r in rows)),
     }
 
 
-def reliability_checkpoint_rank(metrics: dict[str, float]) -> tuple[float, ...]:
-    """Higher tuple is better: completion first, then safety/truncation, completed-pass productivity, progress."""
+def reliability_checkpoint_rank(metrics: dict[str, float], *, finishing: bool = False) -> tuple[float, ...]:
+    """Compare reliability first, then physical outcomes for the control mode."""
     return (
         float(metrics["pass_completion_rate"]),
         -float(metrics["safety_termination_rate"]),
         -float(metrics["truncation_rate"]),
-        float(metrics["median_completed_productivity"]),
+        0.0 if finishing else metrics["median_completed_volume_mm3"],
+        -metrics["mean_max_displacement_m"],
         float(metrics["median_progress"]),
         float(metrics["mean_return"]),
     )
 
 
-def is_better_checkpoint(candidate: dict[str, float], incumbent: dict[str, float] | None) -> bool:
-    return incumbent is None or reliability_checkpoint_rank(candidate) > reliability_checkpoint_rank(incumbent)

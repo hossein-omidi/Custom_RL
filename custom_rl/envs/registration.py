@@ -85,14 +85,7 @@ DEFAULT_REWARD_TRUNCATION_PENALTY = 500.0
 DEFAULT_REWARD_PASS_COMPLETION_BONUS = 1000.0
 DEFAULT_REWARD_FAILURE_PROGRESS_PENALTY_WEIGHT = 1.0
 
-# Second-mode (finishing) axial depth is NOT an RL action; it is a fixed process
-# parameter randomized per episode over [ap_min, ap_max].  The full [0, 12] mm
-# range is physically infeasible (only ap <~ 1.5 mm is stable at any rpm), so ~88%
-# of finishing episodes would be doomed regardless of the spindle-speed policy.
-# For finishing we therefore randomize the depth over the FEASIBLE band only.
-# This restricts no policy action (finishing controls omega alone).  The finishing
-# productivity_weight is set so P/ap_max stays ~= 20 per mm (40/2.0), matching the
-# roughing production scale.
+# Finishing uses a known axial depth, defaulting to the midpoint of its bounds.
 DEFAULT_FINISH_AP_MAX_MM = 2.0
 DEFAULT_FINISH_PRODUCTIVITY_WEIGHT = 40.0
 
@@ -332,6 +325,13 @@ def make_plate_env(**kwargs: Any) -> ODEControlEnv:
             f"{unknown_keys}. Add them to plant_keys or reward_keys if intended."
         )
 
+    target = reward_kwargs.pop("ac_productive_target", reward_kwargs.get("ap_productive_target"))
+    if target is None:
+        target = min(0.5, plant_kwargs["ap_max"])
+    if plant_kwargs.get("control_ap", True) and reward_id in {"dense", "productive"}:
+        if not float(target) > 0.0:
+            raise ValueError("Roughing requires a positive ap_productive_target.")
+        plant_kwargs["ap_productive_target"] = target
     plant = PlatePlant(**plant_kwargs)
 
     step_dt = float(dt) * int(n_substeps)
@@ -355,12 +355,13 @@ def make_plate_env(**kwargs: Any) -> ODEControlEnv:
     # New face-milling names.
     reward_kwargs.setdefault("ap_min", plant.ap_min)
     reward_kwargs.setdefault("ap_max", plant.ap_max)
-    reward_kwargs.setdefault("ap_productive_target", plant.ap_max / 2.0)
+    reward_kwargs["ap_productive_target"] = target
 
     # Backward aliases for reward modules/configs that still use ac_*.
     reward_kwargs.setdefault("ac_min", plant.ap_min)
     reward_kwargs.setdefault("ac_max", plant.ap_max)
-    reward_kwargs.setdefault("ac_productive_target", plant.ap_max / 2.0)
+    if reward_id in {"dense", "productive"}:
+        reward_kwargs.setdefault("control_ap", plant.control_ap)
 
     reward_kwargs.setdefault("ae_min", plant.ae_min)
     reward_kwargs.setdefault("ae_max", plant.ae_max)
@@ -421,9 +422,8 @@ def register_envs() -> None:
 
     ``CustomODEPlateFinish-v0`` (second-mode / finishing control)
         Action = [omega] only.  Axial depth of cut ap is a fixed process
-        parameter, randomized per episode over [ap_min, ap_max] exactly like the
-        milling line y0.  Spindle speed alone is modulated to suppress chatter at
-        a constant depth, for a uniform finishing pass.
+        parameter, constant across episodes by default. Spindle speed alone is
+        modulated to suppress chatter at that depth.
 
     Do not set Gymnasium's external ``max_episode_steps`` here.
     ``make_plate_env`` computes the episode limit from the actual constructed
@@ -460,11 +460,7 @@ def register_envs() -> None:
             kwargs={**common_kwargs, "control_ap": True},
         )
 
-    # Second-mode / finishing control: action = [omega]; ap fixed per episode
-    # and randomized over the FEASIBLE depth band [ap_min, DEFAULT_FINISH_AP_MAX_MM]
-    # (not the full roughing action range, which would doom ~88% of episodes to
-    # unavoidable chatter).  ap is not an action here, so this restricts no policy
-    # choice; productivity_weight is rescaled to keep the production scale matched.
+    # Second-mode / finishing control: [omega], with a known process depth.
     if "CustomODEPlateFinish-v0" not in gym.envs.registry:
         gym.register(
             id="CustomODEPlateFinish-v0",
@@ -472,7 +468,7 @@ def register_envs() -> None:
             kwargs={
                 **common_kwargs,
                 "control_ap": False,
-                "randomize_ap": True,
+                "randomize_ap": False,
                 "ap_max": DEFAULT_FINISH_AP_MAX_MM,
                 "productivity_weight": DEFAULT_FINISH_PRODUCTIVITY_WEIGHT,
             },

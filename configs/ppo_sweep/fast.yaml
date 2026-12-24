@@ -1,17 +1,11 @@
 # Fast PPO configuration: lower optimizer cost per collected transition.
 # Shared timing and exposed stochastic settings are inherited from configs/base.yaml.
-# The reward_params mapping in base.yaml is forwarded to the reward object and
-# checked against the actual runtime attributes during trainer preflight.
+# Shared reward settings are inherited; the trainer supplies mode-specific defaults.
 # Mode (roughing/finishing) is selected by scripts/sweep_ppo.py.
 extends: ../base.yaml
 
 seeds: [0, 1, 2]
 run_name: null
-
-# Prevent the inherited plant.ap_max from being passed to roughing as --ap-max.
-# Finishing receives its explicit --ap-max from the sweep runner.
-plant:
-  ap_max: null
 
 train:
   total_timesteps: 737280

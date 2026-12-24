@@ -29,7 +29,7 @@ plant:
   ae_default: 28.0           # radial immersion [mm]
   feed_per_tooth_mm: 0.20
   w_limit: 3.0e-3            # hard displacement termination [m]
-  wdot_limit: 10.0           # hard velocity termination [m/s]
+  wdot_limit: 10.0           # observation bound [m/s], not a termination threshold
   w_obs_scale: 5.0e-4        # observation scaling [m]
   wdot_obs_scale: 0.5        # observation scaling [m/s]
   modal_damping_ratio: 0.02
@@ -64,7 +64,6 @@ reward:
   wdot_clip: null
   ap_productive_target: 0.5
   include_ae_in_productivity: true
-  productivity_weight: 500
   omega_cost_weight: 2
   termination_penalty: 1000
   truncation_penalty: 425

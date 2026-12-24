@@ -42,6 +42,12 @@ RELIABILITY_METRICS = {
         "scale": 1.0,
         "ylim": None,
     },
+    "median_completed_volume_mm3": {
+        "title": "Completed-pass swept volume",
+        "ylabel": "Median nominal volume [mm³]",
+        "scale": 1.0,
+        "ylim": None,
+    },
     "median_progress": {
         "title": "Final pass progress",
         "ylabel": "Pass progress [%]",
@@ -103,7 +109,7 @@ def load_seed_metrics(
         raise FileNotFoundError(f"Missing evaluation history for training seed {seed}: {path}")
 
     required = {
-        "timesteps", "results", "ep_lengths", *RELIABILITY_METRICS.keys(),
+        "timesteps", "results", "ep_lengths", *(RELIABILITY_METRICS.keys() - {"median_completed_volume_mm3"}),
         "median_completed_return",
     }
     with np.load(path, allow_pickle=False) as data:
@@ -115,7 +121,7 @@ def load_seed_metrics(
         lengths = np.asarray(data["ep_lengths"], dtype=np.float64)
         metric_arrays = {
             key: np.asarray(data[key], dtype=np.float64).reshape(-1)
-            for key in RELIABILITY_METRICS
+            for key in RELIABILITY_METRICS if key in data.files
         }
         completed_return = np.asarray(data["median_completed_return"], dtype=np.float64).reshape(-1)
 
@@ -386,12 +392,15 @@ def _plot_reliability_metrics(
     Statistical data are *not* clipped. Only the displayed SD envelope is
     bounded for quantities that are physically confined to [0, 100] percent.
     """
-    metric_keys = list(RELIABILITY_METRICS)
+    volume_metric = "median_completed_volume_mm3"
+    production_metric = volume_metric if all(
+        volume_metric in curves for by_seed in histories.values() for curves in by_seed.values()
+    ) else "median_completed_productivity"
     colors = plt.rcParams["axes.prop_cycle"].by_key().get("color", ["C0", "C1", "C2"])
     stats_rows: list[list[Any]] = []
     main_keys = (
         "pass_completion_rate", "safety_termination_rate",
-        "median_completed_productivity", "median_progress",
+        production_metric, "median_progress",
     )
     supplemental_keys = ("truncation_rate", "mean_max_displacement_m")
 
@@ -696,7 +705,7 @@ def main(argv: list[str] | None = None) -> int:
     held_steps = int(next(iter(manifest["configurations"]))["effective_run_signature"]["environment"]["controller_hold_env_steps"])
     excluded_metrics = (
         frozenset({"median_completed_productivity", "mean_max_displacement_m"})
-        if held_steps > 1 else frozenset()
+        if held_steps > 1 and not manifest.get("callback_metrics_use_full_simulation_rate") else frozenset()
     )
     if excluded_metrics:
         print("WARNING: held-action callback did not aggregate intermediate-step reward components/peaks; "

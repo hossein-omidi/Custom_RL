@@ -35,10 +35,17 @@ from typing import Any
 
 import gymnasium as gym
 import numpy as np
+if os.name == "nt":
+    # Match the trainer's load order when Anaconda SciPy and pip PyTorch share
+    # a Python user site on Windows.
+    from scipy.linalg import eigh
+
+    eigh(np.eye(2, dtype=np.float64), check_finite=False)
+
 from stable_baselines3 import PPO
 
 from custom_rl import DEFAULT_MODEL_DIR, DEFAULT_TRAJ_DIR, register_envs
-from custom_rl.envs.registration import gym_make_plate
+from custom_rl.envs.registration import DEFAULT_FINISH_AP_MAX_MM, gym_make_plate
 from custom_rl.eval.monte_carlo import face_milling_process_from_info
 from custom_rl.eval.pipeline import (
     discover_model_seeds,
@@ -62,7 +69,7 @@ PASS_COMPLETED_REASONS = {"pass_completed_90percent", "pass_completed"}
 # and discount in training_config.json, which always takes precedence.
 # Older checkpoints from the former trainer used one policy decision per 1 ms
 # environment step, so their fallback remains 1 ms for backward compatibility.
-EVAL_DEFAULT_DT = 1.0e-3
+EVAL_DEFAULT_DT = 1.0e-4
 EVAL_DEFAULT_N_SUBSTEPS = 10
 EVAL_DEFAULT_CONTROLLER_HOLD_ENV_STEPS = 1
 # Legacy-checkpoint fallback only. Unified-run checkpoints load this cap from
@@ -79,6 +86,7 @@ PROCESS_KEYS = (
     "cutter_x",
     "cutter_y",
     "feed_progress",
+    "pass_progress",
     "feed_distance_m",
     "spindle_phase_rad",
     "mean_chip_mm",
@@ -301,13 +309,13 @@ def _resolve_eval_settings(args: argparse.Namespace, config: dict[str, Any] | No
             EVAL_DEFAULT_CONTROLLER_HOLD_ENV_STEPS,
         )),
         "gamma_controller": float(saved_gamma),
-        "ap_max": args.ap_max if args.ap_max is not None else saved_kwargs.get("ap_max", 1.0 if finishing else None),
+        "ap_max": args.ap_max if args.ap_max is not None else saved_kwargs.get("ap_max", DEFAULT_FINISH_AP_MAX_MM if finishing else None),
         "training_env_kwargs": dict(saved_kwargs),
     }
     # Keep kwargs consistent with the resolved effective horizon.
     settings["training_env_kwargs"]["max_episode_steps"] = int(settings["max_episode_steps"])
     if finishing:
-        settings["ap_max"] = float(settings["ap_max"] if settings["ap_max"] is not None else 1.0)
+        settings["ap_max"] = float(settings["ap_max"] if settings["ap_max"] is not None else DEFAULT_FINISH_AP_MAX_MM)
         if settings["ap_max"] <= 0.0:
             raise ValueError("Finishing ap_max must be positive.")
     elif args.ap_max is not None:
@@ -363,20 +371,16 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _episode_ap(env: gym.Env, args: argparse.Namespace, episode: int) -> float | None:
-    """Choose one finishing depth per test episode and reuse it across MC replicas."""
+def _evaluation_ap(env: gym.Env, args: argparse.Namespace) -> float | None:
+    """Reuse the training depth unless an explicit sensitivity depth is requested."""
     if args.env_id != ENV_ID_FINISHING:
         return None
     plant = env.unwrapped.plant
     ap_min = float(getattr(plant, "ap_min"))
     ap_max = float(getattr(plant, "ap_max"))
-    if args.ap is not None:
-        ap = float(args.ap)
-    else:
-        rng = np.random.default_rng(int(args.evaluation_seed + 700_000 + episode))
-        ap = float(rng.uniform(ap_min, ap_max))
-    if not (ap_min <= ap <= ap_max):
-        raise ValueError(f"Finishing ap={ap:g} mm is outside plant bounds [{ap_min:g}, {ap_max:g}] mm.")
+    ap = float(plant.ap_fixed if args.ap is None else args.ap)
+    if not (0.0 < ap and ap_min <= ap <= ap_max):
+        raise ValueError(f"Finishing ap={ap:g} mm must be positive and within [{ap_min:g}, {ap_max:g}] mm.")
     return ap
 
 
@@ -460,7 +464,7 @@ def _process_snapshot(info: dict[str, Any], env: gym.Env) -> dict[str, float]:
     plant = env.unwrapped.plant
     process = face_milling_process_from_info(info, plant)
 
-    for key in ("cutter_x", "cutter_y", "feed_progress", "feed_distance_m", "spindle_phase_rad"):
+    for key in ("cutter_x", "cutter_y", "feed_progress", "pass_progress", "feed_distance_m", "spindle_phase_rad"):
         if key in info:
             process[key] = _safe_float(info[key])
 
@@ -514,6 +518,7 @@ def _rollout_summary(run: dict[str, Any]) -> dict[str, Any]:
         "final_cutter_x_m": _last("cutter_x"),
         "final_cutter_y_m": _last("cutter_y"),
         "final_feed_progress": _last("feed_progress"),
+        "final_pass_progress": _last("pass_progress"),
         "final_omega_rpm": _last("omega_rpm"),
         "final_ap_mm": _last("ap_mm"),
     }
@@ -574,7 +579,7 @@ def main() -> int:
         help=(
             "Control mode; must match training. CustomODEPlate-v0: first-mode "
             "roughing (action [omega, ap]). CustomODEPlateFinish-v0: second-mode "
-            "finishing (action [omega], ap fixed/randomized per episode)."
+            "finishing (action [omega], known fixed depth)."
         ),
     )
 
@@ -640,8 +645,7 @@ def main() -> int:
         help=(
             "Second-mode / finishing only: pin the fixed axial depth of cut ap "
             "[mm] for every evaluation episode. Valid only in finishing mode "
-            "(roughing controls ap as an action). Default None keeps the per-episode "
-            "randomized ap of CustomODEPlateFinish-v0."
+            "(roughing controls ap as an action). The default reuses training depth."
         ),
     )
     parser.add_argument(
@@ -823,6 +827,7 @@ def main() -> int:
         ))
         if args.env_id == ENV_ID_FINISHING:
             env_kwargs["ap_max"] = float(settings["ap_max"])
+            env_kwargs["randomize_ap"] = False
         if args.plant_override:
             overrides = json.loads(args.plant_override)
             allowed = {"initial_eta_std", "initial_etad_std", "process_noise_std", "obs_noise_std"}
@@ -872,7 +877,7 @@ def main() -> int:
             "dynamics_uncertainty_std": settings["dynamics_uncertainty_std"],
             "randomize_y0": settings["randomize_y0"],
             "ap_max": settings["ap_max"],
-            "ap_fixed_mm": args.ap,
+            "ap_fixed_mm": None,  # Set to the effective depth after constructing the plant.
             "plant_override": json.loads(args.plant_override) if args.plant_override else {},
         }
         training_env = (training_config or {}).get("environment", {})
@@ -909,6 +914,7 @@ def main() -> int:
             ("wdot_scale", training_kwargs.get("wdot_scale"), env_kwargs.get("wdot_scale")),
             ("productivity_gate_enabled", training_kwargs.get("productivity_gate_enabled"), env_kwargs.get("productivity_gate_enabled")),
             ("ap_max", training_kwargs.get("ap_max"), env_kwargs.get("ap_max")),
+            ("ap_fixed", training_kwargs.get("ap_fixed"), args.ap if args.ap is not None else env_kwargs.get("ap_fixed")),
             ("initial_eta_std", training_kwargs.get("initial_eta_std"), env_kwargs.get("initial_eta_std")),
             ("initial_etad_std", training_kwargs.get("initial_etad_std"), env_kwargs.get("initial_etad_std")),
             ("process_noise_std", training_kwargs.get("process_noise_std"), env_kwargs.get("process_noise_std")),
@@ -985,7 +991,9 @@ def main() -> int:
         )
         metadata["eval_y0_fixed_m"] = None if args.y0 is None else float(args.y0)
         metadata["eval_y_positions_m"] = None if not args.y_position else [float(v) for v in args.y_position]
-        metadata["eval_ap_fixed_mm"] = None if args.ap is None else float(args.ap)
+        episode_ap = _evaluation_ap(env, args)
+        metadata["eval_ap_fixed_mm"] = episode_ap
+        metadata["evaluation_settings"]["ap_fixed_mm"] = episode_ap
         metadata["eval_ap_max_mm"] = settings["ap_max"]
 
         trajectories: list[dict[str, Any]] = []
@@ -995,13 +1003,10 @@ def main() -> int:
             episode_y_line = _episode_y_line(
                 env, args, randomize_y0=settings["randomize_y0"], episode=ep
             )
-            episode_ap = _episode_ap(env, args, ep)
             reset_options: dict[str, Any] | None = (
                 {"y0": episode_y_line} if episode_y_line is not None else None
             )
-            # Keep the finishing depth fixed across MC replicas within this test
-            # episode. Different outer episodes sample different ap values when
-            # --ap is omitted, preserving coverage of the configured ap range.
+            # Every scenario and replica uses the same finishing depth.
             if episode_ap is not None:
                 reset_options = dict(reset_options or {})
                 reset_options["ap"] = float(episode_ap)
@@ -1009,10 +1014,9 @@ def main() -> int:
             for mc in range(args.n_mc):
                 run_seed = args.evaluation_seed + ep * args.n_mc + mc
                 obs, reset_info = env.reset(seed=run_seed, options=reset_options)
-                # OFFLINE pairing only: read the physical initial modal state
-                # after reset. The policy still receives only its observation.
+                # Offline pairing uses reset diagnostics, not policy inputs.
                 reset_info = dict(reset_info)
-                x_initial = np.asarray(env.unwrapped._state, dtype=np.float64).reshape(-1)
+                x_initial = np.asarray(reset_info["x_modal"], dtype=np.float64).reshape(-1)
                 if not x_initial.size or not np.all(np.isfinite(x_initial)):
                     raise RuntimeError("Invalid initial modal state in PPO evaluation")
                 reset_info["x_modal"] = x_initial.tolist()
@@ -1061,7 +1065,6 @@ def main() -> int:
                 policy_latency_ms: list[float] = []
                 omega_total_variation_rpm = 0.0
                 ap_total_variation_mm = 0.0
-                nominal_volume_mm3 = 0.0
                 previous_physical_command = None
                 while fair_eval_step < max_steps:
                     if fair_eval_step % args.policy_hold_env_steps == 0:
@@ -1121,17 +1124,6 @@ def main() -> int:
                     if not np.isclose(sim_time - action_times[-1], control_dt,
                                       rtol=1e-4, atol=1e-8):
                         raise RuntimeError("Environment-step duration differs from the configured RK4 dt*n_substeps.")
-                    # Integrate physical nominal removed volume on EVERY accepted
-                    # environment step; plotting record_every must never affect it.
-                    ae = float(info.get("ae_mm", env.unwrapped.plant.ae_default))
-                    if not np.isfinite(ae) or ae < 0:
-                        raise RuntimeError("Invalid radial immersion in volume integration")
-                    nominal_mrr = (float(env.unwrapped.plant.feed_per_tooth_mm)
-                                   * int(env.unwrapped.plant.N) / (2.0 * np.pi)
-                                   * float(physical_command[0])
-                                   * max(float(physical_command[1]), 0.0)
-                                   * ae)
-                    nominal_volume_mm3 += nominal_mrr * (sim_time - action_times[-1])
 
                     # Preserve the last sample as well as regular sampled steps;
                     # post-step samples correspond to post-step physical times.
@@ -1218,7 +1210,8 @@ def main() -> int:
                 }
                 run["summary"] = _rollout_summary(run)
                 run["summary"]["duration_s"] = float(sim_time - _safe_float(reset_info.get("t", 0.0), 0.0))
-                run["summary"]["nominal_removed_volume_mm3"] = float(nominal_volume_mm3)
+                nominal_volume_mm3 = float(info["nominal_removed_volume_mm3"])
+                run["summary"]["nominal_removed_volume_mm3"] = nominal_volume_mm3
                 run["summary"]["mean_nominal_mrr_mm3_s"] = float(
                     nominal_volume_mm3 / run["summary"]["duration_s"])
                 run["summary"]["rms_w_m"] = float(np.sqrt(full_w_sum_sq / full_w_count)) if full_w_count else float("nan")
@@ -1341,7 +1334,7 @@ def main() -> int:
         "n_episodes": int(args.n_episodes),
         "n_mc": int(args.n_mc),
         "policy_deterministic": True,
-        "checkpoint_selection": "best EvalCallback checkpoint unless --prefer-final is supplied",
+        "checkpoint_selection": "reliability-ranked checkpoint unless --prefer-final is supplied",
         "recording_unit": "post-step simulated environment step",
         "arguments": vars(args),
         "models": manifest_models,
@@ -1385,6 +1378,7 @@ def main() -> int:
                     "inference_mean_wall_ms": summ["inference_mean_wall_ms"],
                     "inference_p95_wall_ms": summ["inference_p95_wall_ms"],
                     "feed_progress": summ["final_feed_progress"],
+                    "pass_progress": summ["final_pass_progress"],
                     "nominal_removed_volume_mm3": summ["nominal_removed_volume_mm3"],
                     "mean_nominal_mrr_mm3_s": summ["mean_nominal_mrr_mm3_s"],
                     "pass_completed": summ["pass_completed"],
@@ -1397,7 +1391,7 @@ def main() -> int:
                          "mean_nominal_mrr_mm3_s", "rms_w_m", "max_abs_w_m",
                          "rms_force_N", "peak_force_N", "spindle_speed_total_variation_rpm",
                          "depth_total_variation_mm", "inference_mean_wall_ms",
-                         "final_feed_progress"):
+                         "final_feed_progress", "final_pass_progress"):
                 values = np.asarray([x.get(name) if x.get(name) is not None else np.nan for x in summaries], dtype=float)
                 finite = values[np.isfinite(values)]
                 row[name + "_mean"] = float(np.mean(finite)) if finite.size else None

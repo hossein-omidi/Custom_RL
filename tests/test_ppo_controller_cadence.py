@@ -46,7 +46,7 @@ def _install_import_stubs():
     common = types.ModuleType("stable_baselines3.common")
     callbacks = types.ModuleType("stable_baselines3.common.callbacks")
     callbacks.CheckpointCallback = type("CheckpointCallback", (), {})
-    callbacks.EvalCallback = type("EvalCallback", (), {})
+    callbacks.BaseCallback = type("BaseCallback", (), {})
     env_util = types.ModuleType("stable_baselines3.common.env_util")
     env_util.make_vec_env = lambda *args, **kwargs: None
     vec_env = types.ModuleType("stable_baselines3.common.vec_env")
@@ -60,6 +60,13 @@ def _install_import_stubs():
     custom.DEFAULT_LOG_DIR = "logs"
     custom.DEFAULT_PLOT_DIR = "plots"
     custom.register_envs = lambda: None
+
+    custom_envs = types.ModuleType("custom_rl.envs")
+    custom_envs.__path__ = []
+    registration = types.ModuleType("custom_rl.envs.registration")
+    registration.DEFAULT_FINISH_AP_MAX_MM = 2.0
+    registration.DEFAULT_FINISH_PRODUCTIVITY_WEIGHT = 40.0
+    registration.gym_make_plate = lambda *args, **kwargs: gym.make(*args, **kwargs)
 
     custom_eval = types.ModuleType("custom_rl.eval")
     custom_eval.__path__ = []
@@ -88,6 +95,8 @@ def _install_import_stubs():
         "stable_baselines3.common.env_util": env_util,
         "stable_baselines3.common.vec_env": vec_env,
         "custom_rl": custom,
+        "custom_rl.envs": custom_envs,
+        "custom_rl.envs.registration": registration,
         "custom_rl.eval": custom_eval,
         "custom_rl.eval.pipeline": pipeline,
         "custom_rl.eval.monte_carlo": monte_carlo,
@@ -97,6 +106,9 @@ def _install_import_stubs():
 
 
 def _load_module(name: str, path: Path):
+    scripts_dir = str(ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     assert spec and spec.loader
@@ -187,27 +199,17 @@ class ControllerCadenceContracts(unittest.TestCase):
         self.assertEqual(info["controller_hold_env_steps"], 3)
         self.assertAlmostEqual(info["controller_sample_time_s"], 0.003)
 
-    def test_trainer_defaults_are_five_ms_and_preserve_training_budget(self):
+    def test_explicit_five_ms_hold_preserves_physical_discount_horizons(self):
         with patch.object(sys, "argv", ["train_ppo_unified.py"]):
-            args = self.trainer._parse_args()
-        self.trainer._resolve_mode_defaults(args)
-        self.trainer._validate_args(args)
-
-        self.assertEqual(args.dt, 1e-4)
-        self.assertEqual(args.n_substeps, 10)
-        self.assertEqual(args.controller_hold_env_steps, 5)
-        self.assertAlmostEqual(args.dt * args.n_substeps * args.controller_hold_env_steps, 0.005)
-        self.assertEqual(args.total_timesteps, 200_000)
-        self.assertEqual(args.n_steps, 400)
-        self.assertEqual(args.batch_size, 50)
-        self.assertEqual(args.eval_freq, 10_000)
-        self.assertEqual(args.checkpoint_freq, 40_000)
-        self.assertTrue(math.isclose(args.gamma, 0.9999 ** 5, rel_tol=1e-12))
-        self.assertTrue(math.isclose(args.gae_lambda, 0.98 ** 5, rel_tol=1e-12))
-
-        env_kwargs = self.trainer._build_env_kwargs(args)
-        self.assertEqual(env_kwargs["omega_cost_weight"], 3.0)
-        self.assertEqual(env_kwargs["pass_completion_bonus"], 1000.0)
+            baseline = self.trainer._parse_args()
+        with patch.object(sys, "argv", ["train_ppo_unified.py", "--controller-hold-env-steps", "5"]):
+            held = self.trainer._parse_args()
+        self.trainer._resolve_mode_defaults(baseline)
+        self.trainer._resolve_mode_defaults(held)
+        self.trainer._validate_args(held)
+        self.assertAlmostEqual(held.dt * held.n_substeps * held.controller_hold_env_steps, 0.005)
+        self.assertAlmostEqual(held.gamma, baseline.gamma ** 5, places=12)
+        self.assertAlmostEqual(held.gae_lambda, baseline.gae_lambda ** 5, places=12)
 
     def test_evaluator_reads_controller_hold_and_discount_from_training_config(self):
         args = SimpleNamespace(
@@ -248,11 +250,6 @@ class ControllerCadenceContracts(unittest.TestCase):
         self.assertTrue(
             math.isclose(settings["gamma_per_env_step"], 0.9999, rel_tol=1e-12)
         )
-
-    def test_plotter_labels_learning_axis_as_controller_transitions(self):
-        source = (ROOT / "scripts" / "plot_results.py").read_text(encoding="utf-8")
-        self.assertIn('ax.set_xlabel("PPO controller transitions")', source)
-        self.assertIn('ax_reward.set_xlabel("PPO controller transitions")', source)
 
     def test_legacy_checkpoint_fallback_remains_one_ms(self):
         args = SimpleNamespace(

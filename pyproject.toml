@@ -15,6 +15,10 @@ dependencies = [
     "scipy>=1.8.0",
     "stable-baselines3>=2.0.0",
     "matplotlib>=3.5.0",
+    "pyyaml>=6.0",
+    "tensorboard>=2.0",
+    "tqdm>=4.0",
+    "rich>=13.0",
 ]
 
 [project.optional-dependencies]

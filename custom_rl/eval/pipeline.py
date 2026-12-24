@@ -196,8 +196,9 @@ def plant_plot_metadata(env) -> dict[str, Any]:
         # Observation convention
         "observation_type": "scaled_physical_sensor_disp_vel_and_normalized_path",
         "observation_description": (
-            "[w_sensor/w_obs_scale, wdot_sensor/wdot_obs_scale, "
-            "cutter_x/L1, cutter_y/L2]"
+            "[w_sensor/w_obs_scale, wdot_sensor/wdot_obs_scale, cutter_x/L1, cutter_y/L2"
+            + (", swept_volume / required_volume (clipped)" if getattr(plant, "ap_productive_target", 0.0) > 0.0 else "")
+            + "]"
         ),
         "n_sensors": int(getattr(plant, "n_sensors", 0)),
         "sensor_points_m": np.asarray(
@@ -380,7 +381,7 @@ def resolve_ppo_model_path(
     Locate a trained PPO checkpoint for a seed.
 
     Training writes:
-      - ``{model_dir}/best_{seed}/best_model.zip``  (EvalCallback best)
+      - ``{model_dir}/best_{seed}/best_model.zip``  (reliability-ranked best)
       - ``{model_dir}/final_{seed}.zip``            (end of training)
     """
     root = Path(model_dir).resolve()

@@ -154,12 +154,10 @@ def _productivity_vibration_gate(
 def _safe_progress(info: dict[str, Any]) -> float:
     """Return clipped machining progress in [0, 1].
 
-    The plant reports feed_progress = 0 at the beginning of the pass and
-    approximately 0.9 at the configured 90% pass-completion point.  If the
-    value is missing, treat the terminal event as an early failure.
+    Prefer progress relative to the configured pass length over plate coordinates.
     """
     try:
-        progress = float(info.get("feed_progress", 0.0))
+        progress = float(info.get("pass_progress", info.get("feed_progress", 0.0)))
     except Exception:
         progress = 0.0
     if not np.isfinite(progress):
@@ -214,6 +212,8 @@ def _terminal_adjustment(
     multiplier = max(multiplier, 1.0)
     penalty = base_penalty * multiplier
     status = "terminated_failure" if terminated else "truncated_failure"
+    if info.get("termination_reason") == "unproductive_pass":
+        status = "unproductive_pass"
     return -penalty, {
         "terminal_adjustment": -penalty,
         "terminal_bonus": 0.0,
@@ -225,20 +225,10 @@ def _terminal_adjustment(
 
 
 class DenseProductivePlateReward:
-    """Dense reward for productive face milling with vibration suppression.
+    """Reward accepted cutting progress and penalize measured vibration.
 
-    The second physical action is axial depth of cut:
-        ap [mm]
-
-    For the default 2D action, productivity is a normalized material-removal
-    proxy proportional to spindle speed and axial depth:
-        raw_productivity_score = omega_score * ap_score
-        productivity_score = raw_productivity_score * vibration_gate
-
-    If a 3D action is used, the third action is radial immersion/depth ae [mm],
-    and productivity can include ae in the same material-removal proxy:
-        raw_productivity_score = omega_score * ap_score * ae_score
-        productivity_score = raw_productivity_score * vibration_gate
+    Roughing credits normalized swept volume. Finishing credits distance weighted
+    by spindle speed at a known axial depth, independent of its magnitude.
     """
 
     def __init__(
@@ -258,6 +248,7 @@ class DenseProductivePlateReward:
         ap_min: float = 0.0,
         ap_max: float = 1.0,
         ap_productive_target: float = 0.5,
+        control_ap: bool = True,
         ae_min: float = 1.0,
         ae_max: float = 50.0,
         ae_default: float = 25.0,
@@ -333,6 +324,7 @@ class DenseProductivePlateReward:
         self.ap_min = float(ap_min)
         self.ap_max = float(ap_max)
         self.ap_productive_target = float(ap_productive_target)
+        self.control_ap = bool(control_ap)
 
         self.ae_min = float(ae_min)
         self.ae_max = float(ae_max)
@@ -465,24 +457,23 @@ class DenseProductivePlateReward:
         omega_score = (omega - self.omega_min) / (self.omega_max - self.omega_min)
         omega_score = float(np.clip(omega_score, 0.0, 1.0))
 
-        # Normalized MRR proxy: for fixed feed/tooth and fixed cutter diameter,
-        # face-milling material removal is proportional to omega * ap * ae.
-        # Use the full admissible ap range instead of saturating at a target.
-        ap_score = (ap - self.ap_min) / max(self.ap_max - self.ap_min, 1e-12)
-        ap_score = float(np.clip(ap_score, 0.0, 1.0))
-
-        if has_ae_action and self.include_ae_in_productivity:
-            ae_score = (ae - self.ae_min) / (self.ae_max - self.ae_min)
-            ae_score = float(np.clip(ae_score, 0.0, 1.0))
+        # Production is credited once per distance cut, not once per controller
+        # tick. Roughing credits swept volume; finishing normalizes its known
+        # depth out and credits throughput via the physical speed ratio.
+        step_progress = info.get("pass_step_progress")
+        physical_speed_ratio = omega / self.omega_max
+        if step_progress is None:
+            # Standalone reward users without pass kinematics use normalized MRR.
+            ae_ratio = ae / self.ae_default if has_ae_action and self.include_ae_in_productivity else 1.0
+            depth_ratio = max(ap, 0.0) / self.ap_max if self.control_ap else 1.0
+            raw_productivity_score = physical_speed_ratio * depth_ratio * ae_ratio
+        elif self.control_ap:
+            raw_productivity_score = (
+                float(info["pass_step_volume_fraction"]) if self.include_ae_in_productivity
+                else float(step_progress) * max(ap, 0.0) / self.ap_max
+            )
         else:
-            ae_score = 1.0
-
-        # Normalized MRR proxy for face milling. With fixed ae, this reduces
-        # to the omega*ap tradeoff.  The dense productivity term is then gated
-        # by the measured physical vibration, so high MRR is rewarded only when
-        # chatter is controlled.  This is a continuous state-based gate, not a
-        # staged early/late-process rule.
-        raw_productivity_score = omega_score * ap_score * ae_score
+            raw_productivity_score = float(step_progress) * physical_speed_ratio
         productivity_gate = _productivity_vibration_gate(
             w_rms=w_rms,
             wdot_rms=wdot_rms,
@@ -495,6 +486,9 @@ class DenseProductivePlateReward:
         )
         productivity_score = raw_productivity_score * productivity_gate
         productivity_term = self.productivity_weight * productivity_score
+        # The path contribution is already integrated over a step. Only
+        # standalone rate-based rewards and running costs need timestep scaling.
+        productivity_credit = productivity_term * (self.running_reward_scale if step_progress is None else 1.0)
 
         omega_cost = self.omega_cost_weight * (omega_score**2)
         negative_ap = max(-ap, 0.0)
@@ -507,7 +501,6 @@ class DenseProductivePlateReward:
 
         running_reward_unscaled = (
             self.alive_bonus
-            + productivity_term
             - w_cost
             - wdot_cost
             - omega_cost
@@ -517,7 +510,7 @@ class DenseProductivePlateReward:
         )
         # Scale only dense running terms. Terminal completion/failure adjustments
         # remain in their configured physical reward units and are not scaled.
-        reward = self.running_reward_scale * running_reward_unscaled
+        reward = self.running_reward_scale * running_reward_unscaled + productivity_credit
 
         terminal_adjustment, terminal_terms = _terminal_adjustment(
             terminated=bool(terminated),
@@ -546,8 +539,8 @@ class DenseProductivePlateReward:
             "productivity": float(productivity_term),
             "running_reward_unscaled": float(running_reward_unscaled),
             "running_reward_scale": float(self.running_reward_scale),
-            "running_reward_scaled": float(self.running_reward_scale * running_reward_unscaled),
-            "productivity_scaled": float(self.running_reward_scale * productivity_term),
+            "running_reward_scaled": float(self.running_reward_scale * running_reward_unscaled + productivity_credit),
+            "productivity_scaled": float(productivity_credit),
             "vibration_w_cost_scaled": float(self.running_reward_scale * w_cost),
             "vibration_wdot_cost_scaled": float(self.running_reward_scale * wdot_cost),
             "omega_cost_scaled": float(self.running_reward_scale * omega_cost),

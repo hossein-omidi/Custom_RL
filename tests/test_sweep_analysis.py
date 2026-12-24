@@ -25,7 +25,8 @@ def make_run(folder, name, seed_range=(0,1,2), completion=0.7):
             evaluation_callback={'episodes_per_evaluation':2,'evaluation_env_seed':10000}))
         write_json(d/'training_summary.json', dict(status='completed',seed=seed,timesteps_reported_by_model=12000,
             best_evaluation_metrics=dict(pass_completion_rate=completion,safety_termination_rate=0,
-                median_completed_productivity=completion*10,median_progress=completion,mean_return=completion*100,
+                truncation_rate=1-completion,median_completed_volume_mm3=completion*1000,
+                median_progress=completion,mean_return=completion*100,
                 mean_max_displacement_m=0.001)))
         steps=np.array([3000,6000,9000,12000])
         np.savez_compressed(d/'evaluations.npz',timesteps=steps,
@@ -46,7 +47,7 @@ def make_run(folder, name, seed_range=(0,1,2), completion=0.7):
     fn=folder/'evaluation'/'physical_outcomes_replicas.csv'
     with fn.open('w',newline='',encoding='utf-8') as f:
         cols=['training_seed','scenario_index','mc_index','reset_seed','y_line_m','ap_fixed_mm','pass_completed',
-              'termination_reason','feed_progress','return','rms_w_m']
+              'termination_reason','feed_progress','return','rms_w_m','nominal_removed_volume_mm3']
         w=csv.DictWriter(f,fieldnames=cols);w.writeheader()
         for seed in seed_range:
             for epi in range(3):
@@ -56,7 +57,8 @@ def make_run(folder, name, seed_range=(0,1,2), completion=0.7):
                     w.writerow(dict(training_seed=seed,scenario_index=epi,mc_index=mc,reset_seed=1000+k,
                         y_line_m=.20+epi*.01,ap_fixed_mm='',pass_completed=bool(complete),
                         termination_reason='pass_completed_90percent' if complete else 'time_limit_truncated',
-                        feed_progress=1 if complete else .7,**{'return':completion*100+seed*.01},rms_w_m=.001))
+                        feed_progress=1 if complete else .7,**{'return':completion*100+seed*.01},
+                        rms_w_m=.001,nominal_removed_volume_mm3=1000 if complete else 500))
 
 class TestSweepAnalysis(unittest.TestCase):
     def test_train_figures_and_best_selection(self):

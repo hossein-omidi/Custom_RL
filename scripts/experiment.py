@@ -99,6 +99,9 @@ def _flatten_train_cfg(cfg: dict[str, Any]) -> dict[str, Any]:
         if isinstance(block, dict):
             for key, value in block.items():
                 flat.setdefault(key, value)
+    # Keep the noise map for environment validation and expose the two CLI flags.
+    for key, value in resolve_noise_flags(flat).items():
+        flat.setdefault(key, value)
     # Plant ap_max also drives finishing CLI --ap-max when present.
     plant = flat.get("plant")
     if isinstance(plant, dict) and flat.get("ap_max") is None and plant.get("ap_max") is not None:
@@ -151,8 +154,6 @@ def _config_to_train_argv(cfg: dict[str, Any], overrides: argparse.Namespace) ->
     # Resolve plant/noise/reward into actual Gym kwargs. Never let a reward map
     # accidentally reach --reward (which expects an ID string).
     extras = resolve_env_options(merged)
-    for k, v in resolve_noise_flags(merged).items():
-        merged.setdefault(k, v)
     reward_cfg = merged.get("reward")
     if isinstance(reward_cfg, str):  # compatibility with older YAML
         merged.setdefault("reward_id", reward_cfg)
@@ -169,6 +170,7 @@ def _config_to_train_argv(cfg: dict[str, Any], overrides: argparse.Namespace) ->
         "seeds",
         "env_id",
         "ap_max",
+        "ap_fixed",
         "output_root",
         "run_name",
         "total_timesteps",
@@ -232,6 +234,7 @@ def _config_to_train_argv(cfg: dict[str, Any], overrides: argparse.Namespace) ->
     # The trainer validates and stores the exact forwarded environment settings.
     argv.extend(["--env-kwargs-json", json.dumps(extras, allow_nan=False)])
     add_opt("--ap-max", "ap_max", condition=is_finishing)
+    add_opt("--ap-fixed", "ap_fixed", condition=is_finishing)
     add_opt("--output-root", "output_root")
     add_opt("--run-name", "run_name")
     add_opt("--total-timesteps", "total_timesteps")
@@ -605,8 +608,9 @@ def _add_train_override_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--env-id", default=None,
                         choices=["CustomODEPlate-v0", "CustomODEPlateFinish-v0"])
     parser.add_argument("--reward", default=None,
-                        choices=["dense", "productive", "quadratic", "sparse"])
+                        choices=["dense", "productive"])
     parser.add_argument("--ap-max", type=float, default=None)
+    parser.add_argument("--ap-fixed", type=float, default=None, help="Finishing-only: constant training depth [mm].")
     parser.add_argument("--total-timesteps", type=int, default=None)
     parser.add_argument("--n-envs", type=int, default=None)
     parser.add_argument("--vec-env", choices=["subproc", "dummy"], default=None)

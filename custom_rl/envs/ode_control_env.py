@@ -175,6 +175,7 @@ class ODEControlEnv(gym.Env):
 
         if truncated_time:
             info["TimeLimit.truncated"] = True
+            info.setdefault("termination_reason", "time_limit_truncated")
 
         return info
 
@@ -263,8 +264,8 @@ class ODEControlEnv(gym.Env):
         self._step_count += 1
 
         terminated, truncated_term, term_info = self.plant.termination(self._t, self._state)
-        truncated_time = self._step_count >= self.max_episode_steps
-        truncated = bool(truncated_term or truncated_time)
+        truncated_time = not terminated and self._step_count >= self.max_episode_steps
+        truncated = not terminated and bool(truncated_term or truncated_time)
 
         info = self._build_step_info(term_info, truncated_time)
 
@@ -316,7 +317,7 @@ class ODEControlEnv(gym.Env):
 
         if hasattr(self.plant, "n_sensors"):
             # Plate observations are [all sensor displacements, all sensor
-            # velocities, normalized cutter x, normalized cutter y].
+            # velocities, then deterministic path/production features].
             sensor_channels = 2 * int(self.plant.n_sensors)
         else:
             # Generic ODE plants without an explicit sensor count retain the

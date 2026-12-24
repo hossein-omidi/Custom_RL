@@ -21,6 +21,8 @@ from typing import Any
 
 import numpy as np
 
+from ppo_reliability import reliability_checkpoint_rank
+
 # Reuse tested v3 plot functions; do not duplicate statistical/figure code.
 from plot_ppo_sweep import (
     _plot_reliability_metrics,
@@ -246,8 +248,7 @@ def check_training_runs(runs: dict[str, Path]) -> tuple[list[int], dict[str, dic
             if summary.get("status") != "completed" or int(summary.get("timesteps_reported_by_model", -1)) != budget:
                 raise ValueError(f"Incomplete PPO training budget: {d}")
             env = config.get("environment", {})
-            # The effective environment kwargs contain the actual reward coefficients,
-            # unlike inherited YAML sections which are not necessarily forwarded.
+            # Compare the effective environment kwargs, not just the source YAML.
             conditions = {
                 "env_id": env.get("env_id"),
                 "reward_id": env.get("reward_id"),
@@ -285,7 +286,8 @@ def plot(runs: dict[str, Path], out_dir: Path, *, require_diagnostics: bool = Fa
     hold_steps = int(primary_seed_config.get("environment", {}).get("controller_hold_env_steps", 1))
     excluded_metrics = (
         frozenset({"median_completed_productivity", "mean_max_displacement_m"})
-        if hold_steps > 1 else frozenset()
+        if hold_steps > 1 and not primary_seed_config.get("evaluation_callback", {}).get("metrics_use_full_simulation_rate")
+        else frozenset()
     )
     if excluded_metrics:
         print("WARNING: controller_hold_env_steps>1. Existing training callback records "
@@ -464,10 +466,12 @@ def load_evaluation(runs: dict[str, Path]) -> tuple[dict[str, dict[int, dict]], 
             if len(set((s, mc) for s, mc, *_ in scenario_list)) != expected:
                 raise ValueError(f"Duplicate held-out scenario/replica index for {name} seed {seed}")
             scenario_by_seed[seed] = scenario_list
+            completed_volumes = [_float(r, "nominal_removed_volume_mm3") for r in rs if _bool(r, "pass_completed")]
             data = {
                 "completion": float(np.mean([_bool(r, "pass_completed") for r in rs])),
                 "safety": float(np.mean([r["termination_reason"] in SAFETY_REASONS for r in rs])),
-                "progress": float(np.mean([_float(r, "feed_progress") for r in rs])),
+                "progress": float(np.mean([_float(r, "pass_progress" if "pass_progress" in r else "feed_progress") for r in rs])),
+                "completed_volume_mm3": float(np.median(completed_volumes)) if completed_volumes else 0.0,
                 "return": float(np.mean([_float(r, "return") for r in rs])),
                 "rms_displacement_m": float(np.mean([_float(r, "rms_w_m") for r in rs])),
             }
@@ -496,10 +500,8 @@ def screen(runs: dict[str, Path], out_dir: Path) -> dict[str, Any]:
     seeds, _ = check_training_runs(runs)
     mode = None
     per_config: dict[str, dict[str, float]] = {}
-    all_metrics: dict[str, dict[int, dict[str, float]]] = {}
-    wanted = ("pass_completion_rate", "safety_termination_rate",
-              "median_completed_productivity", "median_progress", "mean_return",
-              "mean_max_displacement_m")
+    wanted = ("pass_completion_rate", "safety_termination_rate", "truncation_rate",
+              "median_completed_volume_mm3", "mean_max_displacement_m", "median_progress", "mean_return")
     for name, run_dir in runs.items():
         by_seed = {}
         for seed in seeds:
@@ -522,17 +524,12 @@ def screen(runs: dict[str, Path], out_dir: Path) -> dict[str, Any]:
             if not checkpoint.is_file():
                 raise FileNotFoundError(f"Best checkpoint missing: {checkpoint}")
             by_seed[seed] = parsed
-        all_metrics[name] = by_seed
         per_config[name] = {key: float(np.mean([v[key] for v in by_seed.values()])) for key in wanted}
 
-    def key(name: str):
-        v = per_config[name]
-        if mode == "CustomODEPlateFinish-v0":
-            return (-v["pass_completion_rate"], v["safety_termination_rate"],
-                    v["mean_max_displacement_m"], -v["median_progress"], -v["mean_return"], name)
-        return (-v["pass_completion_rate"], v["safety_termination_rate"],
-                -v["median_completed_productivity"], -v["median_progress"], -v["mean_return"], name)
-    ranked = sorted(per_config, key=key)
+    finishing = mode == "CustomODEPlateFinish-v0"
+    ranked = sorted(per_config, key=lambda name: (
+        tuple(-value for value in reliability_checkpoint_rank(per_config[name], finishing=finishing)), name,
+    ))
     out_dir.mkdir(parents=True, exist_ok=True)
     _write_csv(out_dir / "ppo_training_checkpoint_screening.csv", ["configuration", "n_seeds", *wanted], [
         [name, len(seeds), *[per_config[name][k] for k in wanted]] for name in ranked
@@ -546,7 +543,7 @@ def screen(runs: dict[str, Path], out_dir: Path) -> dict[str, Any]:
             for name in runs
         },
         "warning": "Checkpoint metrics reuse the training callback's selection scenarios and are optimistically biased. Do not use as final, independent performance evidence.",
-        "next_step": "Independently evaluate all profiles to select a configuration; retest that choice against NMPC on different held-out scenarios.",
+        "next_step": "Independently evaluate all profiles to select a configuration; retest that choice on a separate held-out scenario set.",
     }
     (out_dir / "ppo_training_checkpoint_screening.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(f"Preliminary (not independently tested) candidate: {ranked[0]}")
@@ -559,8 +556,8 @@ def _rank_key(values: dict[str, float], mode: str) -> tuple[float, ...]:
     if mode == "CustomODEPlateFinish-v0":
         return (-values["completion"], values["safety"], values["rms_displacement_m"],
                 -values["progress"], -values["return"])
-    return (-values["completion"], values["safety"], -values["progress"],
-            -values["return"], values["rms_displacement_m"])
+    return (-values["completion"], values["safety"], -values["completed_volume_mm3"],
+            values["rms_displacement_m"], -values["progress"], -values["return"])
 
 
 def select(runs: dict[str, Path], out_dir: Path) -> dict[str, Any]:
@@ -571,7 +568,7 @@ def select(runs: dict[str, Path], out_dir: Path) -> dict[str, Any]:
     for name, by_seed in records.items():
         mean_by_name[name] = {
             metric: float(np.mean([row[metric] for row in by_seed.values()]))
-            for metric in ("completion", "safety", "progress", "return", "rms_displacement_m")
+            for metric in ("completion", "safety", "completed_volume_mm3", "progress", "return", "rms_displacement_m")
         }
         sd_by_name[name] = {
             metric: float(np.std([row[metric] for row in by_seed.values()], ddof=1))
@@ -600,7 +597,7 @@ def select(runs: dict[str, Path], out_dir: Path) -> dict[str, Any]:
     result = {
         "status": "screening_recommendation_not_final_test",
         "selection_evaluation_protocol": metadata,
-        "ranking_rule": "completion desc, safety failures asc, then roughing: progress desc/return desc/RMS asc; finishing: RMS asc/progress desc/return desc",
+        "ranking_rule": "completion desc, safety failures asc, then roughing: completed volume desc/RMS asc/progress desc/return desc; finishing: RMS asc/progress desc/return desc",
         "configuration_rank": ranked,
         "suggested_configuration": winner,
         "representative_training_seed": representative_seed,

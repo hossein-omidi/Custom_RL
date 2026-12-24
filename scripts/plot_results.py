@@ -1350,10 +1350,11 @@ def plot_physical_outcomes(traj_dir: Path, out_dir: Path, seeds: list[int]) -> N
     if len(rows_by_seed) > 1 and not conditions_matched:
         print("Physical outcomes warning: scenarios could not be verified as paired across seeds; figure labels them as unpaired.")
     fig, axs = plt.subplots(2, 2, figsize=(11.2, 7.2), sharex=False)
+    progress = "pass" if "final_pass_progress_mean" in all_rows[0] else "feed"
     spec = [
         ("rms_w_m_mean", "rms_w_m_sample_sd", 1e6, "MC-mean sensor displacement RMS (µm)"),
         ("max_abs_w_m_mean", "max_abs_w_m_sample_sd", 1e6, "MC-mean peak |displacement| (µm)"),
-        ("final_feed_progress_mean", "final_feed_progress_sample_sd", 100.0, "Final feed progress (%)"),
+        (f"final_{progress}_progress_mean", f"final_{progress}_progress_sample_sd", 100.0, f"Final {progress} progress (%)"),
         ("pass_completion_fraction", None, 100.0, "Pass completion (%)"),
     ]
     colors = plt.rcParams["axes.prop_cycle"].by_key().get("color", ["C0", "C1", "C2"])
@@ -1437,7 +1438,7 @@ def plot_reliability_selection(log_dir: Path, out_dir: Path, seeds: list[int]) -
     specs = [
         ("pass_completion_rate", "Pass completion rate", (0.0, 1.05)),
         ("safety_termination_rate", "Safety-termination rate", (0.0, 1.05)),
-        ("median_completed_productivity", "Median productivity reward of completed passes", None),
+        ("median_completed_volume_mm3", "Median swept volume of completed passes [mm³]", None),
         ("median_progress", "Median final feed progress", (0.0, 1.05)),
     ]
     histories = {}

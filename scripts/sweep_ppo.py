@@ -1,8 +1,7 @@
 #!/usr/bin/env python
 """Run matched Fast / Balanced / Precise PPO training configurations.
 
-This is an additive orchestration layer. It reuses the repository's existing
-experiment.py and train_ppo_unified.py and does not replace either file.
+Uses experiment.py and train_ppo_unified.py for training.
 """
 from __future__ import annotations
 
@@ -26,6 +25,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from experiment import _flatten_train_cfg, _load_experiment_config  # noqa: E402
+from ppo_reliability import rollout_aligned_interval  # noqa: E402
 
 CONFIG_DIR = REPO_ROOT / "configs" / "ppo_sweep"
 EXPERIMENT_SCRIPT = SCRIPT_DIR / "experiment.py"
@@ -36,9 +36,7 @@ MODE_SETTINGS = {
     "finishing": {"env_id": "CustomODEPlateFinish-v0", "reward": "dense"},
 }
 
-# These are effective settings passed through the existing experiment/trainer
-# CLI. Nested plant/reward blocks inherited from base.yaml are configuration
-# metadata in the current pipeline; they are not forwarded as complete kwargs.
+# Settings that must match across profiles in addition to the effective plant and reward.
 SHARED_CONFIG_KEYS = (
     "n_envs", "vec_env", "start_method", "device", "progress_bar",
     "dt", "n_substeps", "controller_hold_env_steps", "max_episode_steps",
@@ -48,7 +46,7 @@ SHARED_CONFIG_KEYS = (
 REQUIRED_EVALUATION_ARRAYS = {
     "timesteps", "results", "ep_lengths", "pass_completion_rate",
     "safety_termination_rate", "truncation_rate", "median_completed_return",
-    "median_completed_productivity", "median_progress", "mean_max_displacement_m",
+    "median_completed_productivity", "median_completed_volume_mm3", "median_progress", "mean_max_displacement_m",
 }
 
 
@@ -202,6 +200,8 @@ def _command_for(
     *,
     ap_max: float,
     device: str | None,
+    eval_freq: int | None = None,
+    checkpoint_freq: int | None = None,
     preflight: bool = False,
 ) -> list[str]:
     mode_cfg = MODE_SETTINGS[mode]
@@ -214,6 +214,10 @@ def _command_for(
         "--seeds", *[str(seed) for seed in seeds],
         "--total-timesteps", str(total_timesteps),
     ]
+    if eval_freq is not None:
+        command.extend(["--eval-freq", str(eval_freq)])
+    if checkpoint_freq is not None:
+        command.extend(["--checkpoint-freq", str(checkpoint_freq)])
     if mode == "finishing":
         command.extend(["--ap-max", str(float(ap_max))])
     if device is not None:
@@ -244,10 +248,8 @@ def _latest_run(output_root: Path) -> Path:
 
 
 def _expected_eval_steps(cfg: dict[str, Any], total_timesteps: int) -> np.ndarray:
-    n_envs = int(cfg["n_envs"])
-    eval_calls = max(1, min(int(cfg["eval_freq"]), int(total_timesteps)) // n_envs)
-    actual_interval = eval_calls * n_envs
-    return np.arange(actual_interval, int(total_timesteps) + 1, actual_interval, dtype=np.int64)
+    interval = rollout_aligned_interval(int(cfg["eval_freq"]), int(cfg["n_steps"]) * int(cfg["n_envs"]))
+    return np.append(np.arange(interval, total_timesteps, interval, dtype=np.int64), total_timesteps)
 
 
 def validate_completed_run(
@@ -305,6 +307,7 @@ def validate_completed_run(
         "clip_range_final": float(cfg["final_clip_range"]),
     }
     expected_steps = _expected_eval_steps(cfg, total_timesteps)
+    expected_interval = rollout_aligned_interval(int(cfg["eval_freq"]), int(cfg["n_steps"]) * int(cfg["n_envs"]))
     environment_signature: dict[str, Any] | None = None
     fixed_ppo_signature: dict[str, Any] | None = None
     software_signature: dict[str, Any] | None = None
@@ -379,7 +382,7 @@ def validate_completed_run(
             raise RuntimeError(f"Seed {seed} evaluation episode count differs from the sweep configuration.")
         if int(callback.get("evaluation_env_seed", -1)) != int(cfg["callback_eval_seed"]):
             raise RuntimeError(f"Seed {seed} evaluation seed differs from the sweep configuration.")
-        if int(callback.get("frequency_controller_transitions_actual", -1)) != int(expected_steps[0]):
+        if int(callback.get("frequency_controller_transitions_actual", -1)) != expected_interval:
             raise RuntimeError(f"Seed {seed} actual evaluation frequency differs from the expected schedule.")
 
         signature = {
@@ -508,6 +511,13 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("Use at least two unique, non-negative training seeds for mean ± sample-SD comparison.")
 
     requested, effective, common_multiple = calculate_common_budget(configs, args.total_timesteps)
+    reference_cfg = next(iter(configs.values()))
+    requested_eval_freq = int(reference_cfg["eval_freq"])
+    actual_eval_interval = rollout_aligned_interval(requested_eval_freq, common_multiple)
+    actual_checkpoint_interval = rollout_aligned_interval(int(reference_cfg["checkpoint_freq"]), common_multiple)
+    for cfg in configs.values():
+        cfg["eval_freq"] = actual_eval_interval
+        cfg["checkpoint_freq"] = actual_checkpoint_interval
     base_output = _resolve_path(args.output_root)
     sweep_name = args.sweep_name or datetime.now().astimezone().strftime("%Y%m%d_%H%M%S")
     if not re.fullmatch(r"[A-Za-z0-9._-]+", sweep_name):
@@ -531,9 +541,11 @@ def main(argv: list[str] | None = None) -> int:
         output_roots[name] = output_root
         commands[name] = {
             "preflight": _command_for(config_path, output_root, args.mode, seeds, effective,
-                                      ap_max=args.ap_max, device=args.device, preflight=True),
+                                      ap_max=args.ap_max, device=args.device, eval_freq=actual_eval_interval,
+                                      checkpoint_freq=actual_checkpoint_interval, preflight=True),
             "train": _command_for(config_path, output_root, args.mode, seeds, effective,
-                                  ap_max=args.ap_max, device=args.device, preflight=False),
+                                  ap_max=args.ap_max, device=args.device, eval_freq=actual_eval_interval,
+                                  checkpoint_freq=actual_checkpoint_interval),
         }
         rollout = int(cfg["n_steps"]) * int(cfg["n_envs"])
         minibatches = (rollout // int(cfg["batch_size"])) * int(cfg["n_epochs"])
@@ -562,13 +574,6 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Preflight failed for {name}; no sweep training was started.")
                 return int(result.returncode or 2)
 
-    reference_cfg = next(iter(configs.values()))
-    n_envs = int(reference_cfg["n_envs"])
-    eval_calls = max(1, min(int(reference_cfg["eval_freq"]), effective) // n_envs)
-    actual_eval_interval = eval_calls * n_envs
-    checkpoint_calls = max(1, int(reference_cfg["checkpoint_freq"]) // n_envs)
-    actual_checkpoint_interval = checkpoint_calls * n_envs
-
     common_training_settings = {key: reference_cfg.get(key) for key in SHARED_CONFIG_KEYS}
     if args.device is not None:
         common_training_settings["device"] = args.device
@@ -587,7 +592,9 @@ def main(argv: list[str] | None = None) -> int:
         "common_rollout_multiple": common_multiple,
         "parallel_configs": int(args.parallel_configs),
         "common_training_settings": common_training_settings,
+        "requested_evaluation_interval_transitions": requested_eval_freq,
         "actual_evaluation_interval_transitions": actual_eval_interval,
+        "callback_metrics_use_full_simulation_rate": True,
         "actual_checkpoint_interval_transitions": actual_checkpoint_interval,
         "statistical_note": "Bands are mean ± 1 sample SD across independent training-seed metrics; they are not confidence intervals.",
         "configuration_comparison_note": "Each profile changes a bundle of PPO hyperparameters; this sweep does not isolate the causal effect of individual hyperparameters.",

@@ -1,10 +1,10 @@
 # PPO face-milling research pipeline — re-audited version 2
 
-This package replaces three existing scripts under `scripts/` while keeping their CLI entrypoints and trajectory JSON structure. It revises **data integrity, statistical interpretation, runtime safety, and figure generation**. It does **not** change PPO network architecture, optimization hyperparameters, reward, the physical plant, or existing checkpoint formats.
+The Gymnasium and Stable-Baselines3 workflow trains, evaluates, and plots roughing and finishing policies on the regenerative face-milling simulator. The two modes have different control actions and reward objectives; train and evaluate them separately.
 
 ## Contents
 
-- `scripts/train_ppo_unified.py`: compatible trainer, optional shared initial callback evaluation seed; documented evaluation RNG.
+- `scripts/train_ppo_unified.py`: PPO trainer with paired checkpoint evaluation on fixed scenario seeds.
 - `scripts/eval_policy.py`: held-out evaluation and full-step physical outcome metrics, conservative output handling, configurable **storage sampling**, CSV exports.
 - `scripts/plot_results.py`: learning-curve and TensorBoard diagnostics, physically time-aligned MC trajectories, original-sample rolling RMS, publication-resolution PNG + vector PDF, physical outcome figure.
 - `tests/test_pipeline_contracts.py`: seven synthetic contract tests. They use mock objects and do **not** claim to validate milling physics.
@@ -12,7 +12,7 @@ This package replaces three existing scripts under `scripts/` while keeping thei
 
 ## Installation
 
-Copy the three script files into the repository's existing `scripts/` folder, keeping your existing `custom_rl/` package and training data. Back up the old scripts first; never replace your physical plant with a synthetic mock. Run from the repository root, in your environment with Gymnasium, Stable-Baselines3, NumPy, Matplotlib and TensorBoard installed.
+Run from the repository root after installing the package with `python -m pip install -e .`. This installs the PPO workflow dependencies without requiring NMPC or MHE.
 
 ### Training: three independent PPO policies
 
@@ -20,15 +20,12 @@ Copy the three script files into the repository's existing `scripts/` folder, ke
 python scripts/train_ppo_unified.py --seeds 0 1 2
 ```
 
-This preserves the historical evaluation callback seed rule (`training_seed + 10000`) unless you **explicitly** select a common initial evaluation seed:
+Checkpoint evaluation replays the same scenarios across checkpoints and training seeds (starting at `--callback-eval-seed`, default `10000`). Both evaluation and periodic saves run after PPO rollout updates. Evaluation includes the final updated policy even when it falls off the requested cadence. Checkpoints are ranked by qualified pass completion, safety failures, and truncations. Roughing then favors higher completed-pass volume; both modes favor lower peak vibration before progress and return. These scenarios select checkpoints; they do **not** provide an independent performance estimate.
 
-```bash
-python scripts/train_ppo_unified.py --seeds 0 1 2 --callback-eval-seed 10000
-```
+- **Roughing** controls spindle speed and axial depth. A safe arrival only earns completion if the nominal swept volume meets `reward.ap_productive_target` (equivalent uniform axial depth; default 0.5 mm). Progress through the path and qualified completion are separate outcomes.
+- **Finishing** controls spindle speed only. Use `configs/finishing.yaml` or `--env-id CustomODEPlateFinish-v0 --ap-fixed 1.0`. Depth stays constant across episodes; it drives the simulator but is normalized out of the productivity term. Held-out evaluation reuses the training depth unless explicitly overridden with `--ap` for a sensitivity run.
 
-The shared seed improves initial comparison conditions but **does not** guarantee identical stochastic disturbances or test cases at every training checkpoint. Unlike fixed trial schedules, EvalCallback advances its environment RNG while episodes run; the path of the RNG can depend on policy behavior and episode length. Checkpoint-selection reward is only a selection criterion, **not** a held-out performance estimate.
-
-For a **finishing-mode** training run, include `--env-id CustomODEPlateFinish-v0` (and optionally `--ap-max ...`). In finishing mode PPO controls **spindle speed only**; the physical command vector includes a fixed per-episode depth to drive the simulator, but that depth is **not** an actor output.
+Nominal swept volume excludes approach travel and end overshoot. It is a kinematic proxy, not measured material removal. Retrain both modes before comparing rewards or completion rates under the updated objective.
 
 ### Held-out physical evaluation
 

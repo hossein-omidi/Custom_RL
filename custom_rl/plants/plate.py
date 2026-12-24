@@ -208,6 +208,7 @@ class PlatePlant(ODEPlant):
             wdot_sensor / wdot_obs_scale,
             cutter_x / L1,
             cutter_y / L2,
+            volume / required_volume (productive roughing only),
         ]
 
     Default normalized action
@@ -283,6 +284,7 @@ class PlatePlant(ODEPlant):
         y_cutter: float = DEFAULT_Y_CUTTER,
         x0_cutter: float = 0.0,
         x_pass_end_tol: float | None = None,
+        ap_productive_target: float = 0.0,
         dynamics_uncertainty_std: float = 0.0,
         y0_min: float = 0.05,
         y0_max: float = 0.95,
@@ -353,12 +355,12 @@ class PlatePlant(ODEPlant):
         # held at a single constant value ap_fixed.
         self.control_ap = bool(control_ap)
         self.randomize_ap = bool(randomize_ap)
-        if ap_fixed is not None:
-            self._ap_fixed = float(np.clip(ap_fixed, self.ap_min, self.ap_max))
-        else:
-            self._ap_fixed = 0.5 * (self.ap_min + self.ap_max)
-        # Current per-episode axial depth used when ap is a fixed parameter.
-        self._episode_ap = float(self._ap_fixed)
+        self.ap_fixed = float(ap_fixed) if ap_fixed is not None else 0.5 * (self.ap_min + self.ap_max)
+        if not self.control_ap and not (
+            0.0 < self.ap_fixed and self.ap_min <= self.ap_fixed <= self.ap_max
+        ):
+            raise ValueError("Fixed axial depth must be positive and within [ap_min, ap_max].")
+        self._episode_ap = self.ap_fixed
 
         self.D_mm = float(D_mm)
         self.feed_per_tooth_mm = float(feed_per_tooth_mm)
@@ -406,7 +408,7 @@ class PlatePlant(ODEPlant):
         # cutter location.  The path coordinates are part of the state observed
         # by the agent because the face-milling excitation and modal projection
         # depend on where the cutter is on the plate.
-        self.obs_dim = 2 * self.n_sensors + 2
+        self.obs_dim = 2 * self.n_sensors + 2 + int(ap_productive_target > 0.0)
 
         self.w_limit = float(w_limit)
         # Consecutive control steps |w| must exceed w_limit before the episode
@@ -429,6 +431,21 @@ class PlatePlant(ODEPlant):
         self.x_pass_end_m = 0.1 * self.L1 if x_pass_end_tol is None else float(x_pass_end_tol)
         self.x_pass_end_m = float(np.clip(self.x_pass_end_m, 0.0, self.L1))
         self.x_pass_end_tol = self.x_pass_end_m
+        self._pass_feed_start_m = max(-self.x0_cutter, 0.0)
+        self._pass_feed_end_m = self.L1 - self.x0_cutter - self.x_pass_end_m
+        self._pass_length_m = self._pass_feed_end_m - self._pass_feed_start_m
+        if self._pass_length_m <= 0.0:
+            raise ValueError("The cutter must start before the configured pass end.")
+        self._pass_volume_per_mm = 1000.0 * self._pass_length_m * self.ae_default
+        self.ap_productive_target = float(ap_productive_target)
+        if not 0.0 <= self.ap_productive_target <= self.ap_max:
+            raise ValueError("Productive pass depth target must be within [0, ap_max].")
+        if self.ap_productive_target > 0.0 and self.ae_default <= 0.0:
+            raise ValueError("A productive pass requires positive nominal radial immersion.")
+        self._required_pass_volume_mm3 = self.ap_productive_target * self._pass_volume_per_mm
+        self._nominal_removed_volume_mm3 = 0.0
+        self._pass_step_volume_mm3 = 0.0
+        self._pass_step_progress = 0.0
         self._last_omega = float(self.omega_min)
         self._last_ap = float(self.ap_min)
         self._last_ac = self._last_ap  # compatibility alias for old diagnostics
@@ -685,6 +702,13 @@ class PlatePlant(ODEPlant):
         self._last_ap = float(u_phys[1])
         self._last_ac = self._last_ap
         self._last_ae = float(u_phys[2]) if self.control_ae else self.ae_default
+        # Nominal swept volume, excluding approach travel and overshoot at the end.
+        feed_start = max(self._kinematic_step_feed0_m, self._pass_feed_start_m)
+        feed_end = min(self._feed_distance_m, self._pass_feed_end_m)
+        cut_travel_m = max(feed_end - feed_start, 0.0)
+        self._pass_step_progress = cut_travel_m / self._pass_length_m
+        self._pass_step_volume_mm3 = 1000.0 * cut_travel_m * max(self._last_ap, 0.0) * self._last_ae
+        self._nominal_removed_volume_mm3 += self._pass_step_volume_mm3
         self._sync_accepted_kinematics_to_force_module(float(t), append=True)
         hist = self.history_module._state_history
         if not hist or abs(hist[-1][0] - t) > 1e-10:
@@ -733,14 +757,14 @@ class PlatePlant(ODEPlant):
 
     def state_to_obs(self, x: np.ndarray) -> np.ndarray:
         w_sensor, wdot_sensor = self.modal_to_physical(x)
-        obs = np.concatenate(
-            [
-                w_sensor / self.w_obs_scale,
-                wdot_sensor / self.wdot_obs_scale,
-                self._normalized_cutter_position_obs(),
-            ]
-        )
-        return np.asarray(obs, dtype=np.float64)
+        obs = np.empty(self.obs_dim, dtype=np.float64)
+        n = self.n_sensors
+        obs[:n] = w_sensor / self.w_obs_scale
+        obs[n:2 * n] = wdot_sensor / self.wdot_obs_scale
+        obs[2 * n:2 * n + 2] = self._normalized_cutter_position_obs()
+        if self._required_pass_volume_mm3 > 0.0:
+            obs[-1] = min(self._nominal_removed_volume_mm3 / self._required_pass_volume_mm3, 1.0)
+        return obs
 
     # ------------------------------------------------------------------
     # Action scaling and dynamics
@@ -832,13 +856,17 @@ class PlatePlant(ODEPlant):
         # randomize_ap is set, else held at the constant ap_fixed value.
         if not self.control_ap:
             if "ap" in options:
-                self._episode_ap = float(np.clip(float(options["ap"]), self.ap_min, self.ap_max))
+                self._episode_ap = float(options["ap"])
+                if not self.ap_min <= self._episode_ap <= self.ap_max:
+                    raise ValueError("Requested axial depth must be within [ap_min, ap_max].")
             elif self.randomize_ap:
                 randomizer = rng if rng is not None else self._rng
                 if randomizer is not None:
                     self._episode_ap = float(randomizer.uniform(self.ap_min, self.ap_max))
             else:
-                self._episode_ap = float(self._ap_fixed)
+                self._episode_ap = self.ap_fixed
+            if not (0.0 < self._episode_ap and self.ap_min <= self._episode_ap <= self.ap_max):
+                raise ValueError("Episode axial depth must be positive and within [ap_min, ap_max].")
 
         # 2. Reset force module history and internal kinematic states
         self._step_acceleration_disturbance.fill(0.0)
@@ -854,6 +882,9 @@ class PlatePlant(ODEPlant):
         self._kinematic_step_t0 = 0.0
         self._kinematic_step_feed0_m = 0.0
         self._kinematic_step_phase0_rad = 0.0
+        self._nominal_removed_volume_mm3 = 0.0
+        self._pass_step_volume_mm3 = 0.0
+        self._pass_step_progress = 0.0
 
         self._sync_accepted_kinematics_to_force_module(0.0, append=True)
 
@@ -869,7 +900,7 @@ class PlatePlant(ODEPlant):
             "y_cutter": float(self.y_cutter),
             "x_start": float(self.L1 - self.x0_cutter),
             "x_end": float(self.x_pass_end_m),
-            "path_direction": "x=L1 free side -> x=0.1*L1 (90% pass)",
+            "path_direction": "free side toward clamped side",
             "feed_distance_m": float(self._feed_distance_m),
             "spindle_phase_rad": float(self._spindle_phase_rad),
             "rho_interpreted_as": self.rho_interpreted_as,
@@ -896,7 +927,17 @@ class PlatePlant(ODEPlant):
         info["cutter_x"] = float(cutter_x)
         info["cutter_y"] = float(cutter_y)
         info["feed_progress"] = float(1.0 - cutter_x / max(self.L1, 1e-12))
-        info["feed_distance_m"] = float(self._feed_distance_m)
+        info["feed_distance_m"] = self._feed_distance_m
+        info["pass_progress"] = min(max(
+            (self._feed_distance_m - self._pass_feed_start_m) / self._pass_length_m, 0.0
+        ), 1.0)
+        info["pass_step_progress"] = self._pass_step_progress
+        info["nominal_removed_volume_mm3"] = self._nominal_removed_volume_mm3
+        # Equivalent uniform depth over the full target pass at nominal radial immersion.
+        depth = self._nominal_removed_volume_mm3 / self._pass_volume_per_mm if self._pass_volume_per_mm else 0.0
+        info["equivalent_pass_depth_mm"] = depth
+        reference_volume = self._pass_volume_per_mm * self.ap_max
+        info["pass_step_volume_fraction"] = self._pass_step_volume_mm3 / reference_volume if reference_volume else 0.0
         info["spindle_phase_rad"] = float(self._spindle_phase_rad)
         info["omega_rad_s"] = float(self._last_omega)
         info["omega_rpm"] = float(omega_to_rpm(self._last_omega))
@@ -922,10 +963,11 @@ class PlatePlant(ODEPlant):
         # 2. Check physical instability based SOLELY on displacement.
         # A violation must persist for w_limit_grace_steps consecutive checks
         # before terminating (default 1 = immediate, the previous behavior).
-        w_sensor, wdot_sensor = self.modal_to_physical(x)
-        if np.any(np.abs(w_sensor) > self.w_limit):
+        reached_end = self._feed_distance_m >= self._pass_feed_end_m
+        w_sensor, _ = self.modal_to_physical(x)
+        if np.any(np.abs(w_sensor) >= self.w_limit):
             self._w_violation_streak += 1
-            if self._w_violation_streak >= self.w_limit_grace_steps:
+            if reached_end or self._w_violation_streak >= self.w_limit_grace_steps:
                 info["termination_reason"] = "excessive_sensor_displacement"
                 info["max_displacement_m"] = float(np.max(np.abs(w_sensor)))
                 return True, False, info
@@ -935,12 +977,10 @@ class PlatePlant(ODEPlant):
         # Note: Velocity termination removed. Displacement is the true physical
         # limit for machining (chip thickness/tool crash). Velocity is implicitly bounded.
 
-        # 4. Terminate at the configured 90% pass end (default x = 0.1 * L1).
-        # This avoids fixture interference and steep mode-shape gradients at x=0.
-        x_termination_threshold = self.x_pass_end_m
-        if cutter_x <= x_termination_threshold:
-            info["pass_completed"] = True
-            info["termination_reason"] = "pass_completed_90percent"
+        if reached_end:
+            qualified = depth >= self.ap_productive_target * (1.0 - 1e-9)
+            info["pass_completed"] = qualified
+            info["termination_reason"] = "pass_completed" if qualified else "unproductive_pass"
             info["final_cutter_x"] = float(cutter_x)
             return True, False, info
 
@@ -955,7 +995,7 @@ class PlatePlant(ODEPlant):
         low[self.n_sensors : 2 * self.n_sensors] = -self.wdot_limit / self.wdot_obs_scale
         high[self.n_sensors : 2 * self.n_sensors] = self.wdot_limit / self.wdot_obs_scale
 
-        # Normalized cutter coordinates [cutter_x/L1, cutter_y/L2].
+        # Normalized cutter coordinates and, for productive roughing, quota fraction.
         low[2 * self.n_sensors :] = 0.0
         high[2 * self.n_sensors :] = 1.0
 

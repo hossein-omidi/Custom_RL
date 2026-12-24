@@ -39,10 +39,8 @@ def _make_fake_run(
 ) -> dict:
     env_id = "CustomODEPlate-v0" if mode == "roughing" else "CustomODEPlateFinish-v0"
     reward_id = "productive" if mode == "roughing" else "dense"
-    n_envs = int(cfg["n_envs"])
-    eval_calls = max(1, min(int(cfg["eval_freq"]), total) // n_envs)
-    eval_interval = eval_calls * n_envs
-    steps = np.arange(eval_interval, total + 1, eval_interval, dtype=np.int64)
+    eval_interval = 73_728
+    steps = np.r_[np.arange(eval_interval, total, eval_interval, dtype=np.int64), total]
     env = {
         "env_id": env_id,
         "reward_id": reward_id,
@@ -159,6 +157,7 @@ def _make_fake_run(
             truncation_rate=np.linspace(0.2, 0.05, steps.size),
             median_completed_return=np.linspace(1.0, 2.0, steps.size),
             median_completed_productivity=np.linspace(0.0, 3.0, steps.size),
+            median_completed_volume_mm3=np.linspace(0.0, 3000.0, steps.size),
             median_progress=np.linspace(0.2, 0.95, steps.size),
             mean_max_displacement_m=np.linspace(0.001, 0.0015, steps.size),
         )
@@ -192,7 +191,7 @@ class PPOSweepTests(unittest.TestCase):
     def test_common_budget_is_exact_for_all_rollout_sizes(self):
         configs = load_resolved_configs(["fast", "balanced", "precise"])
         requested, effective, multiple = calculate_common_budget(configs)
-        self.assertEqual((requested, effective, multiple), (1_007_616, 1_007_616, 12_288))
+        self.assertEqual((requested, effective, multiple), (737_280, 737_280, 12_288))
         for cfg in configs.values():
             self.assertEqual(effective % (int(cfg["n_steps"]) * int(cfg["n_envs"])), 0)
 
@@ -301,7 +300,7 @@ class PPOSweepTests(unittest.TestCase):
                 "reward": "productive",
                 "seeds": [0, 1],
                 "effective_total_timesteps_per_seed": 1_007_616,
-                "actual_evaluation_interval_transitions": 49_998,
+                "actual_evaluation_interval_transitions": 73_728,
                 "common_training_settings": {
                     key: configs["fast"][key] for key in (
                         "n_envs", "vec_env", "start_method", "device", "progress_bar", "dt",
@@ -360,7 +359,7 @@ class PPOSweepTests(unittest.TestCase):
                 "ap_max_mm": 2.0,
                 "seeds": [0, 1],
                 "effective_total_timesteps_per_seed": 1_007_616,
-                "actual_evaluation_interval_transitions": 49_998,
+                "actual_evaluation_interval_transitions": 73_728,
                 "common_training_settings": {
                     key: configs["fast"][key] for key in (
                         "n_envs", "vec_env", "start_method", "device", "progress_bar", "dt",

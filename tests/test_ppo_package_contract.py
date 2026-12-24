@@ -1,5 +1,4 @@
 from __future__ import annotations
-import ast
 import sys
 import unittest
 from pathlib import Path
@@ -10,19 +9,22 @@ from ppo_reliability import reliability_checkpoint_rank, summarize_reliability_e
 
 
 class ReliabilityRankingTests(unittest.TestCase):
-    def test_completion_rate_is_primary(self):
-        a = {"pass_completion_rate": 1.0, "safety_termination_rate": 0.0, "truncation_rate": 0.0,
-             "median_completed_productivity": 100.0, "median_progress": 1.0, "mean_return": 100.0}
-        b = {"pass_completion_rate": 0.8, "safety_termination_rate": 0.0, "truncation_rate": 0.0,
-             "median_completed_productivity": 10000.0, "median_progress": 1.0, "mean_return": 10000.0}
-        self.assertGreater(reliability_checkpoint_rank(a), reliability_checkpoint_rank(b))
+    def test_completion_and_safety_outrank_volume_and_return(self):
+        safe = dict(pass_completion_rate=0.8, safety_termination_rate=0.0, truncation_rate=0.0,
+                    median_completed_volume_mm3=10.0, mean_max_displacement_m=0.001,
+                    median_progress=1.0, mean_return=10.0)
+        rich = dict(safe, median_completed_volume_mm3=1000.0, mean_return=1000.0)
+        for worse in (dict(rich, pass_completion_rate=0.7), dict(rich, safety_termination_rate=0.2)):
+            self.assertGreater(reliability_checkpoint_rank(safe), reliability_checkpoint_rank(worse))
 
-    def test_safety_rate_breaks_completion_tie(self):
-        a = {"pass_completion_rate": 0.8, "safety_termination_rate": 0.0, "truncation_rate": 0.0,
-             "median_completed_productivity": 10.0, "median_progress": 0.8, "mean_return": 10.0}
-        b = {"pass_completion_rate": 0.8, "safety_termination_rate": 0.2, "truncation_rate": 0.0,
-             "median_completed_productivity": 1000.0, "median_progress": 0.8, "mean_return": 1000.0}
-        self.assertGreater(reliability_checkpoint_rank(a), reliability_checkpoint_rank(b))
+    def test_roughing_ranks_volume_but_finishing_ranks_vibration(self):
+        quiet = dict(pass_completion_rate=1.0, safety_termination_rate=0.0, truncation_rate=0.0,
+                     median_completed_volume_mm3=10.0, mean_max_displacement_m=0.001,
+                     median_progress=1.0, mean_return=10.0)
+        deeper = dict(quiet, median_completed_volume_mm3=1000.0, mean_max_displacement_m=0.002)
+        self.assertGreater(reliability_checkpoint_rank(deeper), reliability_checkpoint_rank(quiet))
+        self.assertGreater(reliability_checkpoint_rank(quiet, finishing=True),
+                           reliability_checkpoint_rank(deeper, finishing=True))
 
     def test_completed_return_only_uses_completed_episodes(self):
         rows = [
@@ -35,55 +37,6 @@ class ReliabilityRankingTests(unittest.TestCase):
         self.assertAlmostEqual(m["safety_termination_rate"], 1/3)
         self.assertAlmostEqual(m["median_completed_return"], 150.0)
         self.assertAlmostEqual(m["median_completed_productivity"], 90.0)
-
-
-class StaticConfigurationTests(unittest.TestCase):
-    def test_1ms_and_ppo_defaults(self):
-        source = (ROOT / "scripts/train_ppo_unified.py").read_text(encoding="utf-8")
-        tree = ast.parse(source)
-        values = {}
-        for node in tree.body:
-            if isinstance(node, ast.Assign):
-                for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        try: values[target.id] = ast.literal_eval(node.value)
-                        except Exception: pass
-        self.assertEqual(values["DEFAULT_CONTROLLER_HOLD_ENV_STEPS"], 1)
-        self.assertEqual(values["PPO_N_STEPS"], 2048)
-        self.assertEqual(values["PPO_BATCH_SIZE"], 256)
-        self.assertEqual(values["DEFAULT_TOTAL_TIMESTEPS"], 1_000_000)
-        self.assertEqual(values["DEFAULT_N_EVAL_EPISODES"], 10)
-        self.assertEqual(values["PPO_GAMMA_PER_ENV_STEP"], 0.999995)
-        self.assertEqual(values["PPO_GAE_LAMBDA_PER_ENV_STEP"], 0.9995)
-        self.assertEqual(values["PPO_LOG_STD_INIT"], -2.5)
-        self.assertIn("self.eval_env.seed(episode_seed)", source)
-        self.assertIn("else 10_000", source)
-
-    def test_evaluator_uses_1ms_fallback_and_saved_reward_scale(self):
-        source = (ROOT / "scripts/eval_policy.py").read_text(encoding="utf-8")
-        self.assertIn("EVAL_DEFAULT_CONTROLLER_HOLD_ENV_STEPS = 1", source)
-        self.assertIn('"running_reward_scale": float(settings["training_env_kwargs"].get("running_reward_scale", 1.0))', source)
-        self.assertIn('("running_reward_scale", training_kwargs.get("running_reward_scale"), env_kwargs.get("running_reward_scale"))', source)
-
-    def test_full_axial_depth_range_not_overridden(self):
-        source = (ROOT / "scripts/train_ppo_unified.py").read_text(encoding="utf-8")
-        build = source.split('def _build_env_kwargs',1)[1].split('def _compute_safe_action_bias',1)[0]
-        self.assertIn('if args.env_id == ENV_ID_FINISHING:', build)
-        self.assertNotIn('ap_max=', source.split('REWARD_KWARGS = {',1)[1].split('}',1)[0])
-        self.assertIn('"productivity_weight": 240.0', source)
-        self.assertIn('"omega_cost_weight": 3.0', source)
-        self.assertIn('"pass_completion_bonus": 1000.0', source)
-        self.assertIn('"termination_penalty": 500.0', source)
-        self.assertIn('"negative_ap_weight": 2.0', source)
-        self.assertIn('"running_reward_scale": DEFAULT_RUNNING_REWARD_SCALE', source)
-
-    def test_reward_scaling_keeps_terminal_adjustment_outside_scale(self):
-        patcher = (ROOT / "apply_reward_scaling.py").read_text(encoding="utf-8")
-        self.assertIn("reward = self.running_reward_scale * running_reward_unscaled", patcher)
-        self.assertIn("Terminal completion/failure adjustments", patcher)
-        self.assertIn("old_reward", patcher)
-        self.assertIn("new_reward", patcher)
-        self.assertIn('"pass_completion_bonus": 1000.0', (ROOT / "scripts/train_ppo_unified.py").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

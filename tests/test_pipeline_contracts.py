@@ -36,6 +36,12 @@ def install_stubs():
     custom.DEFAULT_PLOT_DIR = 'plots'
     custom.register_envs = lambda: None
     sys.modules['custom_rl'] = custom
+    envs = types.ModuleType('custom_rl.envs'); envs.__path__ = []
+    registration = types.ModuleType('custom_rl.envs.registration')
+    registration.DEFAULT_FINISH_AP_MAX_MM = 2.0
+    registration.gym_make_plate = gym.make
+    sys.modules['custom_rl.envs'] = envs
+    sys.modules['custom_rl.envs.registration'] = registration
     ev = types.ModuleType('custom_rl.eval'); ev.__path__=[];sys.modules['custom_rl.eval']=ev
     mc = types.ModuleType('custom_rl.eval.monte_carlo')
     mc.face_milling_process_from_info = lambda info, plant: {}
@@ -90,7 +96,8 @@ class FakeEnv:
     def reset(self,seed=None,options=None):
         self.i=0;self.yy=options.get('y0',0.1) if options else .1
         self.seed=seed
-        return np.zeros(4), {'t':0., 'y_cutter':self.yy,'x_start':.0,'x_end':.1}
+        return np.zeros(4), {'t':0., 'y_cutter':self.yy,'x_start':.0,'x_end':.1,
+                             'x_modal': np.array([self.seed * 1e-9, 0.])}
     def step(self,action):
         self.i+=1
         w=.001 * (1.+self.i/10.) + (self.seed%3) * .00001
@@ -98,7 +105,8 @@ class FakeEnv:
         info={'t':self.i*.001, 'w_sensor':[w], 'wdot_sensor':[0.],
               'cutter_x':self.i*.01, 'cutter_y':self.yy,
               'feed_progress':self.i/6., 'termination_reason':'pass_completed' if self.i==6 else None,
-              'pass_completed':self.i==6, 'F_total_N':[1.,2.,3.]}
+              'pass_completed':self.i==6, 'F_total_N':[1.,2.,3.],
+              'pass_progress':self.i/6., 'nominal_removed_volume_mm3':float(self.i)*10.}
         return obs, 2.0, self.i==6, False, info
     def close(self): pass
 
@@ -113,9 +121,10 @@ def load(name, filename):
 class PipelineContracts(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        install_stubs()
-        cls.ev=load('rechecked_evaluator','eval_policy.py')
-        cls.pl=load('rechecked_plotter','plot_results.py')
+        with patch.dict(sys.modules):
+            install_stubs()
+            cls.ev=load('rechecked_evaluator','eval_policy.py')
+            cls.pl=load('rechecked_plotter','plot_results.py')
 
     def test_time_aligned_interpolation_and_no_extrapolation(self):
         a,b=self.pl._pad_time_series(
@@ -229,6 +238,7 @@ class PipelineContracts(unittest.TestCase):
                         self.assertEqual(r['length'],6)
                         self.assertLess(r['recorded_length'],r['length'])
                         self.assertEqual(r['return'],12.)
+                        self.assertEqual(r['reset_info']['x_modal'], [r['seed'] * 1e-9, 0.])
                         self.assertEqual(r['summary']['duration_s'],.006)
                         self.assertGreater(r['summary']['rms_w_m'],0.)
             self.assertTrue((out/'physical_outcomes_scenarios.csv').exists())
