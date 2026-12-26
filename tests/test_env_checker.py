@@ -134,6 +134,139 @@ def test_episode_cap_reaches_reward(registered):
         _, _, terminated, truncated, info = env.step(np.array([0.0, -1.0]))
         assert truncated and not terminated
         assert info["termination_reason"] == "time_limit_truncated"
-        assert info["reward_terms"]["terminal_adjustment"] == -123
+        assert info["reward_terms"]["terminal_adjustment"] == 0
+    finally:
+        env.close()
+
+
+def test_interval_reward_clipping_keeps_physical_gate(registered):
+    env = gym_make_plate(ENV_ID, **ENV_KWARGS, w_clip=1e-5, wdot_clip=1e-3)
+    try:
+        env.reset(seed=42)
+        _, _, _, _, info = env.step(np.array([0.0, -0.5]))
+        raw = info['interval_sensor_mean_square']
+        cost = info['interval_cost_mean_square']
+        terms = info['reward_terms']
+        assert terms['vibration_signal_source'] == 'physical_interval'
+        assert np.all(cost <= raw + 1e-20)
+        assert cost[0] <= 1e-10 * (1 + 1e-12)
+        assert terms['w_rms_m'] == pytest.approx(np.sqrt(raw[0]))
+        assert terms['vibration_w_cost'] == pytest.approx(0.4 * cost[0] / (1.5e-3)**2)
+    finally:
+        env.close()
+
+
+def test_interval_peak_precedes_pass_success(registered):
+    env = gym_make_plate(ENV_ID, **ENV_KWARGS, x_pass_end_tol=0.99999)
+    try:
+        env.reset(seed=42)
+        _, _, _, _, info = env.step(np.array([0.0, -0.8]))
+        plant = env.unwrapped.plant
+        terminated, truncated, diagnostic = plant.termination_with_interval_peak(
+            info['t'], info['x_modal'], 2 * plant.w_limit)
+        assert terminated and not truncated
+        assert diagnostic['termination_reason'] == 'excessive_sensor_displacement'
+        assert not diagnostic.get('pass_completed', False)
+    finally:
+        env.close()
+
+
+def test_invalid_reward_configuration_rejected(registered):
+    with pytest.raises(ValueError, match='Nonfinite reward coefficient'):
+        gym_make_plate(ENV_ID, **ENV_KWARGS, w_weight=float('nan'))
+
+
+def test_interval_quadrature_and_intermediate_failure(registered, monkeypatch):
+    from custom_rl.envs import ode_control_env as module
+    real = module.integrate
+    samples = []
+
+    def recording(*args, accepted_callback, **kwargs):
+        def observe(t, x):
+            samples.append(plant.modal_to_physical(x, clip=False)[0])
+            accepted_callback(t, x)
+        return real(*args, accepted_callback=observe, **kwargs)
+
+    monkeypatch.setattr(module, "integrate", recording)
+    env = gym_make_plate(ENV_ID, **ENV_KWARGS)
+    try:
+        plant = env.unwrapped.plant
+        _, initial = env.reset(seed=5)
+        samples.append(initial["w_sensor"])
+        _, _, _, _, info = env.step(np.array([0., -.8]))
+        assert len(samples) == 11
+        ms = np.mean(np.square(samples), axis=1)
+        assert info["interval_sensor_mean_square"][0] == pytest.approx(
+            np.mean((ms[1:] + ms[:-1]) / 2), abs=1e-22)
+        assert info["max_displacement_m"] == pytest.approx(np.max(np.abs(samples)))
+
+        def spike(*args, accepted_callback, **kwargs):
+            result = real(*args, **kwargs)
+            for i in range(10):
+                accepted_callback((i+1)*1e-4, result * (1e8 if i == 4 else 1))
+            return result
+        monkeypatch.setattr(module, "integrate", spike)
+        env.reset(seed=5)
+        _, _, end, cap, info = env.step(np.array([0., -.8]))
+        assert end and not cap and np.max(np.abs(info["w_sensor"])) < plant.w_limit
+        assert info["termination_reason"] == "excessive_sensor_displacement"
+    finally:
+        env.close()
+
+
+def test_sensor_noise_does_not_change_open_loop_truth(registered):
+    def trajectory(noise):
+        env = gym_make_plate(ENV_ID, obs_noise_std=noise, dynamics_uncertainty_std=.001)
+        try:
+            env.reset(seed=42)
+            return [env.step(np.array([0., -.8]))[-1]["x_modal"] for _ in range(3)]
+        finally:
+            env.close()
+    np.testing.assert_array_equal(trajectory(0.), trajectory(.05))
+
+
+@pytest.mark.parametrize("env_id,action,production", [
+    (ENV_ID, [1., -5/6], 500/12),
+    ("CustomODEPlateFinish-v0", [1.], 40.),
+])
+def test_ideal_pass_speed_ablation(registered, env_id, action, production):
+    for weight in (0., .005, 2.):
+        env = gym_make_plate(env_id, **ENV_KWARGS, omega_cost_weight=weight)
+        try:
+            env.reset(seed=42)
+            _, _, _, _, info = env.step(np.array(action))
+            fn = env.unwrapped.reward_fn
+            x = info["x_modal"]
+            info.update(interval_sensor_mean_square=np.zeros(2), interval_cost_mean_square=np.zeros(2))
+            reward = fn(0., x, np.array(action), x, False, False, info)
+            assert reward * 16875 == pytest.approx(production - weight * 16875/24)
+            info["w_sensor"][0] = np.nan
+            with pytest.raises(FloatingPointError):
+                fn(0., x, np.array(action), x, False, False, info)
+            assert fn.last_reward_terms == {}
+        finally:
+            env.close()
+
+
+@pytest.mark.parametrize("physical_end", [False, True])
+def test_sb3_bootstraps_only_administrative_timeout(registered, physical_end):
+    from stable_baselines3 import PPO
+    from gymnasium.wrappers import RecordEpisodeStatistics
+    env = gym_make_plate(ENV_ID, max_episode_steps=1, **({"w_limit": 1e-12} if physical_end else {}))
+    rewards = []
+    class Capture(RecordEpisodeStatistics):
+        def step(self, action):
+            obs, r, end, cap, info = super().step(action)
+            assert end == physical_end and cap != physical_end
+            rewards.append(r)
+            return obs, r, end, cap, info
+    try:
+        model = PPO("MlpPolicy", Capture(env), n_steps=2, batch_size=2, n_epochs=1,
+                    gamma=.9, learning_rate=0., seed=42, device="cpu")
+        model.policy.value_net.weight.data.zero_()
+        model.policy.value_net.bias.data.fill_(2.)
+        model.learn(2)
+        np.testing.assert_allclose(model.rollout_buffer.rewards.ravel(),
+                                   np.asarray(rewards) + (0 if physical_end else 1.8), rtol=1e-6)
     finally:
         env.close()

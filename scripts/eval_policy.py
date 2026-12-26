@@ -249,19 +249,21 @@ def _resolve_eval_settings(args: argparse.Namespace, config: dict[str, Any] | No
     """Use saved training settings unless the user explicitly overrides them."""
     env_cfg = (config or {}).get("environment", {})
     if not isinstance(env_cfg, dict):
-        env_cfg = {}
+        raise ValueError("Invalid training environment record")
     saved_kwargs = env_cfg.get("kwargs", {})
     if not isinstance(saved_kwargs, dict):
-        saved_kwargs = {}
+        raise ValueError("Invalid saved environment kwargs")
 
     env_id = args.env_id or env_cfg.get("env_id") or ENV_ID
     finishing = env_id == ENV_ID_FINISHING
     reward = args.reward or env_cfg.get("reward_id") or ("dense" if finishing else "productive")
     ppo_cfg = (config or {}).get("ppo", {})
     if not isinstance(ppo_cfg, dict):
-        ppo_cfg = {}
+        raise ValueError("Invalid saved PPO settings")
     probe = env_cfg.get("probe")
     if not isinstance(probe, dict):
+        if probe is not None:
+            raise ValueError("Invalid training probe")
         probe = {}
 
     def pick(cli_name: str, saved_value: Any, fallback: Any) -> Any:
@@ -410,9 +412,10 @@ def _aggregate_scalar_mc_runs(
     if end <= start:
         return np.asarray([], dtype=np.float64), np.asarray([], dtype=np.float64), np.asarray([], dtype=np.float64)
     grid = np.arange(start, end + 0.5 * dt, dt, dtype=np.float64)
+    grid = grid[grid <= end + 1e-12]
     aligned = np.vstack([np.interp(grid, t, v) for v, t in valid])
     mean = np.mean(aligned, axis=0)
-    std = np.std(aligned, axis=0, ddof=1) if aligned.shape[0] > 1 else np.zeros_like(mean)
+    std = np.std(aligned, axis=0, ddof=1) if aligned.shape[0] > 1 else np.full_like(mean, np.nan)
     return grid, mean, std
 
 
@@ -428,6 +431,12 @@ def make_registered_plate_env(_env_id: str = ENV_ID, **env_kwargs: Any) -> gym.E
     """
     register_envs()
     return gym_make_plate(_env_id, **env_kwargs)
+
+
+def _replica_seed(base, scenario, replica):
+    # Independent of the number of requested scenarios, replicas or policies.
+    seq = np.random.SeedSequence([1, scenario, replica, base])
+    return int(seq.generate_state(1, dtype=np.uint64)[0])
 
 
 def _episode_y_line(
@@ -448,8 +457,8 @@ def _episode_y_line(
         y_value = float(args.y0)
     elif args.y_position:
         y_value = float(args.y_position[episode % len(args.y_position)])
-    elif args.n_mc > 1 and randomize_y0:
-        rng = np.random.default_rng(int(args.evaluation_seed + 500_000 + episode))
+    elif randomize_y0:
+        rng = np.random.default_rng([0, episode, args.evaluation_seed])
         y_value = float(rng.uniform(y_min, y_max))
     else:
         return None
@@ -817,6 +826,9 @@ def main() -> int:
             raise ValueError(f"Seed {seed} config mode {settings['env_id']} differs from selected mode {args.env_id}.")
 
         env_kwargs = dict(settings["training_env_kwargs"])
+        if "running_reward_scale" in env_kwargs:
+            train_dt = float(env_kwargs["dt"]) * int(env_kwargs["n_substeps"])
+            env_kwargs["running_reward_scale"] *= settings["dt"] * settings["n_substeps"] / train_dt
         env_kwargs.update(plate_env_kwargs(
             reward_id=settings["reward"],
             dt=settings["dt"],
@@ -968,6 +980,12 @@ def main() -> int:
         metadata["gamma_per_environment_step"] = float(settings["gamma_per_env_step"])
         metadata["signal_timestamp_semantics"] = "post-step environment time"
         metadata["action_timestamp_semantics"] = "time at action application start"
+        metadata["sampling"] = {
+            "operating": "one line per scenario",
+            "replica": "SeedSequence([1, scenario, replica, base]), uint64",
+            "streams": ["operating", "initial", "modal_acceleration", "process", "measurement"],
+            "sd_ddof": 1,
+        }
         metadata["eval_seed_base"] = int(args.evaluation_seed)
         metadata["eval_dynamics_uncertainty_std"] = float(settings["dynamics_uncertainty_std"])
         metadata["eval_randomize_y0"] = bool(settings["randomize_y0"])
@@ -1012,7 +1030,7 @@ def main() -> int:
                 reset_options["ap"] = float(episode_ap)
 
             for mc in range(args.n_mc):
-                run_seed = args.evaluation_seed + ep * args.n_mc + mc
+                run_seed = _replica_seed(args.evaluation_seed, ep, mc)
                 obs, reset_info = env.reset(seed=run_seed, options=reset_options)
                 # Offline pairing uses reset diagnostics, not policy inputs.
                 reset_info = dict(reset_info)
@@ -1103,9 +1121,10 @@ def main() -> int:
                     if not np.isfinite(float(reward)):
                         raise RuntimeError(f"Non-finite reward at episode {ep}, MC {mc}.")
                     if w_full.size:
-                        full_w_sum_sq += float(np.dot(w_full, w_full))
+                        full_w_sum_sq += float(info["interval_sensor_mean_square"][0]) * w_full.size
                         full_w_count += int(w_full.size)
-                        full_w_max = max(full_w_max, float(np.max(np.abs(w_full))))
+                        full_w_max = max(full_w_max, float(np.max(np.abs(w_full))),
+                                         float(info.get("max_displacement_m", 0.0)))
                     reward_offset_in_hold = (fair_eval_step - 1) % args.policy_hold_env_steps
                     full_reward_sum += (
                         settings["gamma_per_env_step"] ** reward_offset_in_hold
@@ -1232,6 +1251,9 @@ def main() -> int:
 
             mc_summary = {
                 "n_mc": int(args.n_mc),
+                "support_time_s": sorted(set(r["summary"]["duration_s"] for r in mc_runs)),
+                "safety_count": sum(r["termination_reason"] == "excessive_sensor_displacement" for r in mc_runs),
+                "truncated_count": sum(bool(r["truncated"]) for r in mc_runs),
                 "return_mean": float(np.mean(returns)) if returns.size else float("nan"),
                 "return_std": float(np.std(returns, ddof=1)) if returns.size > 1 else None,
                 "length_mean": float(np.mean(lengths)) if lengths.size else float("nan"),
@@ -1239,6 +1261,10 @@ def main() -> int:
                 "pass_completed_fraction": float(pass_completed_count / max(len(mc_runs), 1)),
             }
 
+            mc_summary["support_at_time"] = [
+                sum(r["summary"]["duration_s"] >= t for r in mc_runs)
+                for t in mc_summary["support_time_s"]
+            ]
             if args.n_mc > 1 and mc_runs:
                 w_series: list[np.ndarray] = []
                 times_runs: list[np.ndarray] = []
@@ -1256,7 +1282,7 @@ def main() -> int:
                     mc_summary.update(
                         {
                             "max_abs_w_mean": mean_w.tolist(),
-                            "max_abs_w_std": std_w.tolist(),
+                            "max_abs_w_std": [float(x) if np.isfinite(x) else None for x in std_w],
                             "times": times_agg.tolist(),
                         }
                     )
@@ -1394,9 +1420,13 @@ def main() -> int:
                          "final_feed_progress", "final_pass_progress"):
                 values = np.asarray([x.get(name) if x.get(name) is not None else np.nan for x in summaries], dtype=float)
                 finite = values[np.isfinite(values)]
+                row[name + "_n"] = int(finite.size)
                 row[name + "_mean"] = float(np.mean(finite)) if finite.size else None
                 row[name + "_sample_sd"] = float(np.std(finite, ddof=1)) if finite.size > 1 else None
             row["pass_completion_fraction"] = float(np.mean([x["pass_completed"] for x in summaries]))
+            row["safety_count"] = episode["mc_summary"]["safety_count"]
+            row["truncated_count"] = episode["mc_summary"]["truncated_count"]
+            row["unproductive_count"] = sum(r["termination_reason"] == "unproductive_pass" for r in episode["runs"])
             scenario_rows.append(row)
 
     for filename, rows in (

@@ -66,6 +66,7 @@ def _install_import_stubs():
     registration = types.ModuleType("custom_rl.envs.registration")
     registration.DEFAULT_FINISH_AP_MAX_MM = 2.0
     registration.DEFAULT_FINISH_PRODUCTIVITY_WEIGHT = 40.0
+    registration.DEFAULT_PRODUCTIVE_REWARD_KWARGS = {"productivity_weight": 500.0, "running_reward_scale": 1.0 / 24.0}
     registration.gym_make_plate = lambda *args, **kwargs: gym.make(*args, **kwargs)
 
     custom_eval = types.ModuleType("custom_rl.eval")
@@ -266,6 +267,25 @@ class ControllerCadenceContracts(unittest.TestCase):
         settings = self.evaluator._resolve_eval_settings(args, None)
         self.assertEqual(settings["controller_hold_env_steps"], 1)
         self.assertAlmostEqual(settings["dt"] * settings["n_substeps"], 0.001)
+
+
+    def test_scenario_identity_ignores_replica_count(self):
+        env = SimpleNamespace(unwrapped=SimpleNamespace(plant=SimpleNamespace(L2=1.)))
+        def scenarios(n):
+            args = SimpleNamespace(y0=None, y_position=None, evaluation_seed=42, n_mc=n)
+            return [(self.evaluator._episode_y_line(env, args, randomize_y0=True, episode=i),
+                     self.evaluator._replica_seed(42, i, 0)) for i in range(3)]
+        self.assertEqual(scenarios(1), scenarios(5))
+        self.assertNotEqual(self.evaluator._replica_seed(42, 0, 1),
+                            self.evaluator._replica_seed(42, 1, 0))
+
+
+def test_mc_replica_support_and_sample_sd():
+    from custom_rl.eval.monte_carlo import aggregate_mc_sensor_runs
+    _, mean, sd, n = aggregate_mc_sensor_runs([np.array([1., 5.]), np.array([3.])])
+    assert n == 2
+    np.testing.assert_allclose(mean[:, 0], [2., 5.])
+    np.testing.assert_allclose(sd[:, 0], [np.sqrt(2.), np.nan])
 
 
 if __name__ == "__main__":

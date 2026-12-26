@@ -85,6 +85,7 @@ from custom_rl import register_envs
 from custom_rl.envs.registration import (
     DEFAULT_FINISH_AP_MAX_MM,
     DEFAULT_FINISH_PRODUCTIVITY_WEIGHT,
+    DEFAULT_PRODUCTIVE_REWARD_KWARGS,
     gym_make_plate,
 )
 from custom_rl.eval.pipeline import plate_env_kwargs
@@ -104,12 +105,12 @@ VALID_ENV_IDS = (ENV_ID_ROUGHING, ENV_ID_FINISHING)
 # ---------------------------------------------------------------------------
 # Balanced PPO defaults
 # ---------------------------------------------------------------------------
-# 1 ms controller baseline. With 3 workers, rollout_size=3*2048=6144;
-# batch_size=256 divides this exactly (24 minibatches per epoch).
+# 1 ms controller baseline. With 3 workers, rollout_size=3*4096=12288;
+# batch_size=512 divides this exactly (24 minibatches per epoch).
 PPO_LEARNING_RATE = 2.5e-4
 PPO_FINAL_LEARNING_RATE = 2.5e-5
-PPO_N_STEPS = 2048
-PPO_BATCH_SIZE = 256
+PPO_N_STEPS = 4096
+PPO_BATCH_SIZE = 512
 PPO_N_EPOCHS = 8
 
 # Long-horizon settings per 1 ms environment/controller transition.
@@ -131,10 +132,10 @@ PPO_ADAM_EPS = 1e-5
 SAFE_AP_FRACTION = 0.15
 
 # PPO transitions equal fine environment transitions because controller hold=1.
-DEFAULT_TOTAL_TIMESTEPS = 1_000_000
-DEFAULT_EVAL_FREQ = 100_000
-DEFAULT_N_EVAL_EPISODES = 10  # paired screening set for reliability-based checkpoint selection
-DEFAULT_CHECKPOINT_FREQ = 200_000
+DEFAULT_TOTAL_TIMESTEPS = 737_280
+DEFAULT_EVAL_FREQ = 73_728
+DEFAULT_N_EVAL_EPISODES = 5  # paired screening set for reliability-based checkpoint selection
+DEFAULT_CHECKPOINT_FREQ = 245_760
 
 DEFAULT_DT = 1.0e-4
 DEFAULT_N_SUBSTEPS = 10
@@ -144,35 +145,8 @@ DEFAULT_DYNAMICS_UNCERTAINTY_STD = 0.001
 
 # Reference scaling for time-integrated running costs at a 1 ms plant step.
 # Swept-volume credit and terminal adjustments are already in pass-level units.
-DEFAULT_RUNNING_REWARD_SCALE = 1.0 / 24.0
-REWARD_KWARGS = {
-    "w_weight": 0.4,
-    "wdot_weight": 0.02,
-    "w_scale": 1.5e-3,
-    "wdot_scale": 1.0,
-    "action_weight": 0.0,
-    "negative_ap_weight": 2.0,
-    "ap_action_weight": 0.0,
-    "alive_bonus": 0.0,
-    "require_physical_info": True,
-    "w_clip": None,
-    "wdot_clip": None,
-    "ap_productive_target": 0.5,
-    "include_ae_in_productivity": True,
-    "productivity_weight": 500,
-    "omega_cost_weight": 2.0,
-    "termination_penalty": 1000,
-    "truncation_penalty": 350,
-    "pass_completion_bonus": 300,
-    "failure_progress_penalty_weight": 1.0,
-    "productivity_gate_enabled": True,
-    "productivity_w_gate": 1.5e-3,
-    "productivity_wdot_gate": 1.0,
-    "productivity_wdot_gate_weight": 0.05,
-    "productivity_gate_power": 2.0,
-    "productivity_gate_min": 0.1,
-    "running_reward_scale": DEFAULT_RUNNING_REWARD_SCALE,
-}
+DEFAULT_RUNNING_REWARD_SCALE = DEFAULT_PRODUCTIVE_REWARD_KWARGS["running_reward_scale"]
+REWARD_KWARGS = dict(DEFAULT_PRODUCTIVE_REWARD_KWARGS)
 
 
 Schedule = Callable[[float], float]
@@ -228,12 +202,16 @@ class ControllerSampleTimeWrapper(gym.Wrapper):
             "productivity_scaled", "vibration_w_cost_scaled", "vibration_wdot_cost_scaled", "omega_cost_scaled",
         ), 0.0)
 
+        ms_sum = 0.0
         steps_taken = 0
         for steps_taken in range(1, self.hold_env_steps + 1):
             observation, reward, terminated, truncated, info = self.env.step(action)
+            if "interval_sensor_mean_square" in info:
+                ms_sum += float(info["interval_sensor_mean_square"][0])
             total_reward += reward_discount * float(reward)
             if "w_sensor" in info:
                 peak_displacement = max(peak_displacement, float(np.max(np.abs(info["w_sensor"]))))
+            peak_displacement = max(peak_displacement, float(info.get("max_displacement_m", 0.0)))
             terms = info.get("reward_terms", {})
             for key in reward_costs:
                 reward_costs[key] += terms.get(key, 0.0)
@@ -243,6 +221,8 @@ class ControllerSampleTimeWrapper(gym.Wrapper):
 
         info = dict(info)
         info["max_displacement_m"] = max(peak_displacement, info.get("max_displacement_m", 0.0))
+        if "interval_sensor_mean_square" in info:
+            info["controller_w_ms"] = ms_sum / steps_taken
         info["controller_reward_components"] = reward_costs
         info["controller_hold_env_steps"] = int(steps_taken)
         info["controller_sample_time_s"] = float(
@@ -268,13 +248,10 @@ def make_registered_plate_env(
     """
     register_envs()
     env = gym_make_plate(_env_id, **env_kwargs)
-    if int(_controller_hold_env_steps) > 1:
-        env = ControllerSampleTimeWrapper(
-            env,
-            hold_env_steps=int(_controller_hold_env_steps),
-            gamma_per_env_step=float(_gamma_per_env_step),
-        )
-    return env
+    return ControllerSampleTimeWrapper(
+        env, hold_env_steps=int(_controller_hold_env_steps),
+        gamma_per_env_step=float(_gamma_per_env_step),
+    )
 
 
 
@@ -326,8 +303,43 @@ class ReliabilityEvalCallback(BaseCallback):
         self.episode_csv = self.log_dir / "evaluation_episodes.csv"
         self.history_npz = self.log_dir / "evaluations.npz"
 
+        self.visits = np.zeros(10, dtype=np.int64)
+        self.saturated = np.zeros(2 if not finishing else 1, dtype=np.int64)
+        self.completed = self.failures = self.timeouts = 0
+
     def _on_step(self) -> bool:
+        actions = self.locals["actions"]
+        if not np.isfinite(actions).all() or not np.isfinite(self.locals["rewards"]).all():
+            raise FloatingPointError("Nonfinite PPO transition")
+        self.saturated += (np.abs(actions) >= 1).sum(axis=0)
+        for done, info in zip(self.locals["dones"], self.locals["infos"]):
+            progress = float(info["pass_progress"])
+            self.visits[min(9, int(10 * progress))] += 1
+            if done:
+                if info["TimeLimit.truncated"]:
+                    self.timeouts += 1
+                elif info.get("pass_completed", False):
+                    self.completed += 1
+                else:
+                    self.failures += 1
         return True
+
+    def _on_rollout_end(self):
+        # Cumulative counts at every rollout, including initial exploration.
+        snapshot = {
+            "controller_transitions": self.num_timesteps,
+            "progress_decile_counts": self.visits.tolist(),
+            "saturation_fraction": (self.saturated / self.num_timesteps).tolist(),
+            "completed": self.completed, "physical_failures": self.failures,
+            "timeouts": self.timeouts,
+        }
+        if self.num_timesteps == self.model.n_steps * self.training_env.num_envs:
+            _write_json(self.log_dir / "initial_coverage.json", snapshot)
+        _write_json(self.log_dir / "training_coverage.json", snapshot)
+        for i, count in enumerate(self.saturated):
+            self.logger.record(f"coverage/saturation_action_{i}", count / self.num_timesteps)
+        self.logger.record("coverage/physical_failures", self.failures)
+        self.logger.record("coverage/completed", self.completed)
 
     def _on_rollout_start(self) -> None:
         # SB3 calls this after training on the preceding rollout. In contrast,
@@ -404,6 +416,7 @@ class ReliabilityEvalCallback(BaseCallback):
             obs = self.eval_env.reset()
             episode_return = 0.0
             episode_length = 0
+            duration = integrated_ms = 0.0
             max_displacement = 0.0
             final_progress = 0.0
             productivity_sum = 0.0
@@ -418,6 +431,9 @@ class ReliabilityEvalCallback(BaseCallback):
                 info = dict(infos[0])
                 episode_return += float(rewards[0])
                 episode_length += 1
+                dt = float(info["controller_sample_time_s"])
+                duration += dt
+                integrated_ms += dt * float(info["controller_w_ms"])
 
                 if "w_sensor" in info:
                     w = np.asarray(info["w_sensor"], dtype=np.float64).reshape(-1)
@@ -452,6 +468,9 @@ class ReliabilityEvalCallback(BaseCallback):
                 "evaluation_seed": int(episode_seed),
                 "return": float(episode_return),
                 "length": int(episode_length),
+                "duration_s": duration,
+                "rms_w_m": float(np.sqrt(integrated_ms / duration)),
+                "mrr_mm3_s": float(final_info["nominal_removed_volume_mm3"]) / duration,
                 "pass_completed": bool(completed),
                 "termination_reason": reason,
                 "safety_termination": bool(safety_failure),
@@ -473,7 +492,7 @@ class ReliabilityEvalCallback(BaseCallback):
             "termination_reason", "safety_termination", "truncated", "final_progress",
             "max_displacement_m", "max_displacement_ratio", "productivity_reward_sum",
             "nominal_removed_volume_mm3", "vibration_cost_sum", "omega_cost_sum", "checkpoint_completion_rate",
-            "checkpoint_safety_termination_rate",
+            "checkpoint_safety_termination_rate", "duration_s", "rms_w_m", "mrr_mm3_s",
         ]
         write_header = not self.episode_csv.exists()
         with self.episode_csv.open("a", newline="", encoding="utf-8") as stream:
@@ -521,7 +540,7 @@ def _parse_args() -> argparse.Namespace:
     )
 
     parser.add_argument("--total-timesteps", type=int, default=DEFAULT_TOTAL_TIMESTEPS,
-                        help="Total PPO/controller transitions across all workers (default 1M at 1 ms each).")
+                        help="Total PPO/controller transitions across all workers (default 737280 at 1 ms each).")
     parser.add_argument("--n-envs", type=int, default=3)
     parser.add_argument("--vec-env", choices=["subproc", "dummy"], default="subproc")
     parser.add_argument(
@@ -588,7 +607,13 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="Construct and validate the environment/configuration, then exit without training.",
     )
-    return parser.parse_args()
+    # Direct CLI and experiment.py share the same mode YAML. Explicit flags win.
+    from experiment import _flatten_train_cfg, _load_experiment_config, _config_to_train_argv
+    requested = parser.parse_args()
+    mode = "finishing" if requested.env_id == ENV_ID_FINISHING else "roughing"
+    cfg = _flatten_train_cfg(_load_experiment_config(_SCRIPTS_DIR.parent / "configs" / f"{mode}.yaml"))
+    defaults = parser.parse_args(_config_to_train_argv(cfg, argparse.Namespace())[2:])
+    return parser.parse_args(namespace=defaults)
 
 
 def _resolve_mode_defaults(args: argparse.Namespace) -> None:
@@ -618,6 +643,8 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("At least one seed is required.")
     if any(seed < 0 for seed in args.seeds):
         raise ValueError("Seeds must be non-negative integers.")
+    if any(s + args.n_envs > 2**32 for s in args.seeds):
+        raise ValueError("PPO seeds must fit uint32")
     if len(set(args.seeds)) != len(args.seeds):
         raise ValueError("Duplicate seeds are not allowed in one run.")
 
@@ -650,6 +677,9 @@ def _validate_args(args: argparse.Namespace) -> None:
             f"rollout_size={rollout_size} must be divisible by batch_size={args.batch_size}."
         )
 
+    if not np.isfinite([args.dt, args.learning_rate, args.final_learning_rate,
+                        args.clip_range, args.final_clip_range, args.dynamics_uncertainty_std]).all():
+        raise ValueError("Nonfinite PPO configuration")
     if args.dt <= 0.0 or args.n_substeps <= 0 or args.max_episode_steps <= 0:
         raise ValueError("dt, n_substeps and max_episode_steps must all be positive.")
     if args.controller_hold_env_steps <= 0:
@@ -703,8 +733,21 @@ def _build_env_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         allowed = PLANT_KEYS | REWARD_KEYS | {"process_noise_std", "obs_noise_std"}
         if set(extra) - allowed:
             raise ValueError(f"Unknown environment JSON keys: {sorted(set(extra) - allowed)}")
+        if args.env_id == ENV_ID_ROUGHING and "ap_fixed" in extra:
+            raise ValueError("ap_fixed is finishing only")
+        for key in ("control_ap", "control_ae", "randomize_ap", "require_physical_info",
+                    "use_process_damping", "include_ae_in_productivity", "productivity_gate_enabled"):
+            if key in extra and type(extra[key]) is not bool:
+                raise ValueError(f"{key} must be a boolean")
+        if not extra.get("require_physical_info", True):
+            raise ValueError("PPO requires physical sensors")
         kwargs.update(extra)
+    for key, value in extra.items():
+        if isinstance(value, (int, float)) and not np.isfinite(value):
+            raise ValueError(f"Nonfinite environment parameter {key}")
     if args.env_id == ENV_ID_FINISHING:
+        if float(kwargs.get("ap_action_weight", 0)) != 0:
+            raise ValueError("Finishing has no depth action")
         kwargs["ap_max"] = float(args.ap_max)
         if kwargs.get("control_ap", False) or kwargs.get("randomize_ap", False) or kwargs.get("control_ae", False):
             raise ValueError("Finishing requires speed-only control at a constant axial depth.")
@@ -997,7 +1040,11 @@ def _train_one_seed(
     environment_step_dt = float(args.dt * args.n_substeps)
     controller_sample_time = environment_step_dt * args.controller_hold_env_steps
 
+    # SB3 normally offsets workers by rank. Allocate disjoint blocks even
+    # when successive training seeds are adjacent. Gym accepts large integers.
+    worker_base = (1 << 64) + (int(seed) << 32)
     seed_config = {
+        "worker_seed_base": worker_base,
         "schema_version": 1,
         "created_at": datetime.now().astimezone().isoformat(),
         "seed": int(seed),
@@ -1067,7 +1114,9 @@ def _train_one_seed(
             "checkpoint_selection_metric": (
                 "lexicographic: pass_completion_rate desc, safety_termination_rate asc, "
                 "truncation_rate asc, "
-                + ("" if args.env_id == ENV_ID_FINISHING else "median_completed_volume_mm3 desc, ")
+                + ("median_completed_rms_w_m asc, median_completed_duration_s asc, "
+                   if args.env_id == ENV_ID_FINISHING else
+                   "median_completed_volume_mm3 desc, median_completed_mrr_mm3_s desc, ")
                 + "mean_max_displacement_m asc, median_progress desc, mean_return desc"
             ),
             "cross_seed_note": (
@@ -1181,6 +1230,7 @@ def _train_one_seed(
         device=args.device,
     )
     _init_action_bias(model, safe_bias)
+    env.seed(worker_base)  # after PPO initialization, before first reset
 
     print(f"\n========== TRAINING SEED {seed} ==========")
     print(f"Training envs: {args.n_envs} ({args.vec_env}); rollout={rollout_size}; batch={args.batch_size}")

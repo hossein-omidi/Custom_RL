@@ -13,8 +13,8 @@ seeds: [0]
 # Timing (env step / controller)
 # ---------------------------------------------------------------------------
 timing:
-  dt: 2.5e-4                 # RK4 substep [s]
-  n_substeps: 4            # env/safety step = dt * n_substeps
+  dt: 1.0e-4                 # RK4 substep [s]
+  n_substeps: 10            # env/safety step = dt * n_substeps
   controller_hold_env_steps: 1
   max_episode_steps: 250000
 
@@ -64,7 +64,7 @@ reward:
   wdot_clip: null
   ap_productive_target: 0.5
   include_ae_in_productivity: true
-  omega_cost_weight: 2
+  omega_cost_weight: 0.0  # ablate against 0.005 and legacy 2.0
   termination_penalty: 1000
   truncation_penalty: 425
   pass_completion_bonus: 200
@@ -86,7 +86,7 @@ train:
   vec_env: subproc
   start_method: spawn
   device: cpu
-  progress_bar: true
+  progress_bar: false
   learning_rate: 2.5e-4
   final_learning_rate: 2.5e-5
   n_steps: 4096
@@ -107,6 +107,7 @@ train:
 evaluation:
   n_episodes: 5
   n_mc: 5
+  evaluation_seed: 1000
   prefer_final: false
   overwrite: true
 

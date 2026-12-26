@@ -94,13 +94,23 @@ def _physical_vibration_cost(
     w_scale = max(float(w_scale), 1e-12)
     wdot_scale = max(float(wdot_scale), 1e-12)
 
+    w_rms = float(np.sqrt(np.mean(w_sensor**2)))
+    wdot_rms = float(np.sqrt(np.mean(wdot_sensor**2)))
+
     if w_clip is not None:
         w_sensor = np.clip(w_sensor, -float(w_clip), float(w_clip))
     if wdot_clip is not None:
         wdot_sensor = np.clip(wdot_sensor, -float(wdot_clip), float(wdot_clip))
 
-    w_rms = float(np.sqrt(np.mean(w_sensor**2)))
-    wdot_rms = float(np.sqrt(np.mean(wdot_sensor**2)))
+    if "interval_sensor_mean_square" in info:
+        ms = np.asarray(info["interval_sensor_mean_square"], dtype=float)
+        cost_ms = np.asarray(info["interval_cost_mean_square"], dtype=float)
+        for values in (ms, cost_ms):
+            if values.shape != (2,) or not np.isfinite(values).all() or np.any(values < 0):
+                raise FloatingPointError("Invalid interval sensor statistics")
+        return (float(w_weight * cost_ms[0] / w_scale**2),
+                float(wdot_weight * cost_ms[1] / wdot_scale**2),
+                "physical_interval", float(np.sqrt(ms[0])), float(np.sqrt(ms[1])))
 
     w_norm = w_sensor / w_scale
     wdot_norm = wdot_sensor / wdot_scale
@@ -156,12 +166,9 @@ def _safe_progress(info: dict[str, Any]) -> float:
 
     Prefer progress relative to the configured pass length over plate coordinates.
     """
-    try:
-        progress = float(info.get("pass_progress", info.get("feed_progress", 0.0)))
-    except Exception:
-        progress = 0.0
+    progress = float(info.get("pass_progress", info.get("feed_progress", 0.0)))
     if not np.isfinite(progress):
-        progress = 0.0
+        raise FloatingPointError("Nonfinite machining progress")
     return float(np.clip(progress, 0.0, 1.0))
 
 
@@ -197,7 +204,7 @@ def _terminal_adjustment(
         }
 
     progress = _safe_progress(info)
-    if _pass_completed(info):
+    if terminated and _pass_completed(info):
         bonus = float(pass_completion_bonus)
         return bonus, {
             "terminal_adjustment": bonus,
@@ -207,11 +214,13 @@ def _terminal_adjustment(
             "terminal_status": "pass_completed",
         }
 
-    base_penalty = float(termination_penalty if terminated else truncation_penalty)
+    # Administrative time limits bootstrap in PPO; they are not physical failures.
+    administrative = not terminated and info.get("termination_reason") == "time_limit_truncated"
+    base_penalty = float(termination_penalty if terminated else (0.0 if administrative else truncation_penalty))
     multiplier = 1.0 + float(failure_progress_penalty_weight) * (1.0 - progress)
     multiplier = max(multiplier, 1.0)
     penalty = base_penalty * multiplier
-    status = "terminated_failure" if terminated else "truncated_failure"
+    status = "terminated_failure" if terminated else ("administrative_truncation" if administrative else "truncated_failure")
     if info.get("termination_reason") == "unproductive_pass":
         status = "unproductive_pass"
     return -penalty, {
@@ -223,6 +232,20 @@ def _terminal_adjustment(
         "terminal_status": status,
     }
 
+
+
+def _validate_reward_numbers(reward):
+    """Reject invalid coefficients before a rollout starts."""
+    for name, value in vars(reward).items():
+        if isinstance(value, (float, int)) and not isinstance(value, bool):
+            if not np.isfinite(value):
+                raise ValueError(f"Nonfinite reward coefficient: {name}")
+            if name.endswith(("_weight", "_penalty", "_scale")) and value < 0:
+                raise ValueError(f"Negative reward coefficient: {name}")
+    for name in ("w_scale", "wdot_scale", "w_clip", "wdot_clip"):
+        value = getattr(reward, name)
+        if value is not None and value <= 0:
+            raise ValueError(f"{name} must be positive")
 
 class DenseProductivePlateReward:
     """Reward accepted cutting progress and penalize measured vibration.
@@ -346,6 +369,7 @@ class DenseProductivePlateReward:
         )
         self.failure_progress_penalty_weight = float(failure_progress_penalty_weight)
         self.last_reward_terms: dict[str, float | str] = {}
+        _validate_reward_numbers(self)
 
         if self.omega_max <= self.omega_min:
             raise ValueError("omega_max must be greater than omega_min.")
@@ -389,6 +413,8 @@ class DenseProductivePlateReward:
             and np.isfinite(float(ap_i))
         ):
             ae_i = info.get("ae_mm")
+            if ae_i is not None and not np.isfinite(float(ae_i)):
+                raise FloatingPointError("Nonfinite applied radial immersion")
             ae_val = (
                 float(ae_i)
                 if (ae_i is not None and np.isfinite(float(ae_i)))
@@ -396,6 +422,8 @@ class DenseProductivePlateReward:
             )
             return float(omega_i), float(ap_i), ae_val, has_ae_action
 
+        if omega_i is not None or ap_i is not None or "pass_step_progress" in info:
+            raise FloatingPointError("Invalid or incomplete applied machining action")
         return self._scale_action(u)
 
     def _scale_action(self, u: np.ndarray) -> tuple[float, float, float, bool]:
@@ -435,8 +463,9 @@ class DenseProductivePlateReward:
         x_next = np.asarray(x_next, dtype=np.float64).reshape(-1)
         u = np.asarray(u, dtype=np.float64).reshape(-1)
 
-        if not np.all(np.isfinite(x_next)):
-            return -float(self.termination_penalty)
+        self.last_reward_terms = {}
+        if not np.all(np.isfinite(x_next)) or not np.all(np.isfinite(u)):
+            raise FloatingPointError("Nonfinite reward state or action")
 
         w_cost, wdot_cost, signal_source, w_rms, wdot_rms = _physical_vibration_cost(
             info,
@@ -450,7 +479,7 @@ class DenseProductivePlateReward:
             require_physical_info=self.require_physical_info,
         )
         if not np.isfinite(w_cost) or not np.isfinite(wdot_cost):
-            return -float(self.termination_penalty)
+            raise FloatingPointError("Nonfinite vibration cost")
 
         omega, ap, ae, has_ae_action = self._physical_action(u, info)
 
@@ -555,9 +584,9 @@ class DenseProductivePlateReward:
         }
 
         if not np.isfinite(reward):
-            reward = -float(self.termination_penalty)
+            raise FloatingPointError("Nonfinite plate reward")
 
-        return float(np.clip(reward, -1e4, 1e4))
+        return float(reward)
 
 
 class DenseQuadraticPlateReward:
@@ -609,6 +638,7 @@ class DenseQuadraticPlateReward:
         )
         self.failure_progress_penalty_weight = float(failure_progress_penalty_weight)
         self.last_reward_terms: dict[str, float | str] = {}
+        _validate_reward_numbers(self)
 
     def __call__(
         self,
@@ -623,8 +653,9 @@ class DenseQuadraticPlateReward:
         x_next = np.asarray(x_next, dtype=np.float64).reshape(-1)
         u = np.asarray(u, dtype=np.float64).reshape(-1)
 
-        if not np.all(np.isfinite(x_next)):
-            return -float(self.termination_penalty)
+        self.last_reward_terms = {}
+        if not np.all(np.isfinite(x_next)) or not np.all(np.isfinite(u)):
+            raise FloatingPointError("Nonfinite reward state or action")
 
         w_cost, wdot_cost, signal_source, w_rms, wdot_rms = _physical_vibration_cost(
             info,
@@ -638,7 +669,7 @@ class DenseQuadraticPlateReward:
             require_physical_info=self.require_physical_info,
         )
         if not np.isfinite(w_cost) or not np.isfinite(wdot_cost):
-            return -float(self.termination_penalty)
+            raise FloatingPointError("Nonfinite vibration cost")
 
         action_cost = float(np.sum(np.clip(u, -1.0, 1.0) ** 2))
         reward = self.alive_bonus - w_cost - wdot_cost - self.action_weight * action_cost
@@ -667,9 +698,9 @@ class DenseQuadraticPlateReward:
         }
 
         if not np.isfinite(reward):
-            reward = -float(self.termination_penalty)
+            raise FloatingPointError("Nonfinite plate reward")
 
-        return float(np.clip(reward, -1e4, 1e4))
+        return float(reward)
 
 
 class SparseStablePlateReward:

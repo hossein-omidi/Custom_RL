@@ -562,6 +562,17 @@ def _physical_signal_labels(n_sensors: int) -> list[str]:
     return labels
 
 
+def _show_support(ax, times, values):
+    """Mark changes in the number of contributing replicas."""
+    counts = np.isfinite(values).sum(axis=0)
+    if counts.size and counts.min() < len(values):
+        support = ax.twinx()
+        support.step(times, counts, where="post", color="0.45", linestyle=":", lw=1)
+        support.set_ylim(0, len(values) + 0.5)
+        support.set_yticks(sorted({0, int(counts.min()), len(values)}))
+        support.set_ylabel("Runs observed", color="0.4")
+
+
 def _nan_mean_std(values: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute pointwise mean and sample SD, tolerating unequal rollout lengths."""
     finite = np.isfinite(values)
@@ -724,6 +735,7 @@ def plot_state_trajectories(
     for dim in range(state_dim):
         ax = axes[dim]
 
+        _show_support(ax, t_grid, S[:, :, dim])
         mean_s, std_s, valid = _nan_mean_std(S[:, :, dim])
 
         if S.shape[0] > 1:
@@ -849,6 +861,7 @@ def plot_action_trajectories(
             actions_are_physical=actions_are_physical_for_plot,
         )
 
+        _show_support(ax, t_grid, series)
         mean_a, std_a, valid = _nan_mean_std(series)
         band = PLOT_STD_MULT * std_a
 
@@ -935,6 +948,7 @@ def plot_process_arrays(
 
     for dim, key in enumerate(keys):
         ax = axes[dim]
+        _show_support(ax, t_grid, P[:, :, dim])
         mean_p, std_p, valid = _nan_mean_std(P[:, :, dim])
         if P.shape[0] > 1:
             band = PLOT_STD_MULT * std_p
@@ -1274,6 +1288,7 @@ def plot_vibration_rms_envelope(
     axes = np.asarray(axes).reshape(-1)
     for j, ax in enumerate(axes):
         envelopes = R[:, :, j] * 1e6
+        _show_support(ax, grid, envelopes)
         means, sds, supported = _nan_mean_std(envelopes)
         valid = supported & np.isfinite(means)
         ax.plot(grid[valid], means[valid], linewidth=1.4, color="C0")

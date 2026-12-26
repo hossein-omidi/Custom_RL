@@ -225,7 +225,10 @@ def aggregate_mc_sensor_runs(
         stacked[i, : run.shape[0], : run.shape[1]] = run
 
     mean = np.nanmean(stacked, axis=0)
-    std = np.nanstd(stacked, axis=0)
+    count = np.isfinite(stacked).sum(axis=0)
+    ss = np.nansum((stacked - mean)**2, axis=0)
+    std = np.sqrt(np.divide(ss, count - 1, where=count > 1,
+                            out=np.full_like(mean, np.nan)))
     times = _build_common_times(times_runs, max_len, default_dt=default_dt)
     return times, mean, std, len(runs_2d)
 
@@ -309,7 +312,7 @@ def plot_mc_sensor_bands(
         else:
             t_valid = times[valid]
             mean_valid = mean[valid]
-            std_valid = np.nan_to_num(std[valid], nan=0.0, posinf=0.0, neginf=0.0)
+            std_valid = std[valid]
             band = MC_BAND_STD_MULT * std_valid
             ax.plot(t_valid, mean_valid, lw=1.5, label=f"{label} mean")
             ax.fill_between(

@@ -186,16 +186,21 @@ class ODEControlEnv(gym.Env):
         options: Optional[dict[str, Any]] = None,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         super().reset(seed=seed)
-        rng = self.np_random
-
+        # A fixed number of draws per episode keeps later episodes independent
+        # of duration and prevents sensor noise from changing the forcing.
+        root = np.random.SeedSequence(self.np_random.integers(2**32, size=4))
+        operating, initial, self._forcing, self._process, self._measurement = (
+            np.random.default_rng(child) for child in root.spawn(5)
+        )
         if hasattr(self.plant, "bind_rng"):
-            self.plant.bind_rng(rng)
-
-        reset_options = options or {}
-        try:
-            self._state, info = self.plant.reset(rng, options=reset_options)
-        except TypeError:
-            self._state, info = self.plant.reset(rng)
+            self.plant.bind_rng(self._forcing)
+        reset_options = dict(options or {})
+        if getattr(self.plant, "randomize_y0", False) and not {"y0", "y_cutter"} & reset_options.keys():
+            reset_options["y0"] = operating.uniform(self.plant.y0_min, self.plant.y0_max)
+        if reset_options:
+            self._state, info = self.plant.reset(initial, options=reset_options)
+        else:
+            self._state, info = self.plant.reset(initial)
 
         self._state = np.asarray(self._state, dtype=np.float64).reshape(-1)
         self._t = 0.0
@@ -223,7 +228,7 @@ class ODEControlEnv(gym.Env):
         action = self._clamp_action(action)
 
         if hasattr(self.plant, "bind_rng"):
-            self.plant.bind_rng(self.np_random)
+            self.plant.bind_rng(self._forcing)
 
         history_module = self._get_history_module()
 
@@ -236,6 +241,30 @@ class ODEControlEnv(gym.Env):
         if hasattr(self.plant, "begin_step"):
             self.plant.begin_step(t_prev, action)
 
+        # Streaming trapezoidal quadrature over accepted states only.
+        sums = np.zeros(4)
+        peak = 0.0
+        previous = None
+        def sample(t, state):
+            nonlocal previous, peak
+            w, v = self.plant.modal_to_physical(state, clip=False)
+            wc = getattr(self.reward_fn, "w_clip", None)
+            vc = getattr(self.reward_fn, "wdot_clip", None)
+            w_cost = w if wc is None else np.clip(w, -wc, wc)
+            v_cost = v if vc is None else np.clip(v, -vc, vc)
+            w2, v2 = np.dot(w, w) / w.size, np.dot(v, v) / v.size
+            values = np.array([w2, v2, w2 if wc is None else np.mean(w_cost**2),
+                               v2 if vc is None else np.mean(v_cost**2)])
+            if not np.isfinite(values).all():
+                raise FloatingPointError("Nonfinite accepted sensor statistics")
+            peak = max(peak, float(np.max(np.abs(w))))
+            if previous is not None:
+                sums[:] += 0.5 * (previous + values) * self.dt
+            previous = values
+
+        callback = sample if hasattr(self.plant, "termination_with_interval_peak") else None
+        if callback is not None:
+            callback(t_prev, x_prev)
         self._state = integrate(
             self.plant.dynamics,
             self._t,
@@ -244,6 +273,7 @@ class ODEControlEnv(gym.Env):
             self.dt,
             n_steps=self.n_substeps,
             history_module=history_module,
+            accepted_callback=callback,
         )
 
         self._t += self._step_dt
@@ -251,7 +281,7 @@ class ODEControlEnv(gym.Env):
         # Optional process noise. If used, synchronize the last accepted history
         # state so the regenerative model sees the same state as the environment.
         if self.process_noise_std > 0.0:
-            self._state = self._state + self.process_noise_std * self.np_random.standard_normal(
+            self._state = self._state + self.process_noise_std * self._process.standard_normal(
                 self._state.shape
             )
             if not np.isfinite(self._state).all():
@@ -263,11 +293,22 @@ class ODEControlEnv(gym.Env):
 
         self._step_count += 1
 
-        terminated, truncated_term, term_info = self.plant.termination(self._t, self._state)
+        if callback is not None:
+            w_end, _ = self.plant.modal_to_physical(self._state, clip=False)
+            peak = max(peak, float(np.max(np.abs(w_end))))
+        check_interval = getattr(self.plant, "termination_with_interval_peak", None)
+        if callback is not None and check_interval is not None:
+            terminated, truncated_term, term_info = check_interval(self._t, self._state, peak)
+        else:
+            terminated, truncated_term, term_info = self.plant.termination(self._t, self._state)
         truncated_time = not terminated and self._step_count >= self.max_episode_steps
         truncated = not terminated and bool(truncated_term or truncated_time)
 
         info = self._build_step_info(term_info, truncated_time)
+        if callback is not None:
+            info["interval_sensor_mean_square"] = sums[:2] / self._step_dt
+            info["interval_cost_mean_square"] = sums[2:] / self._step_dt
+            info["max_displacement_m"] = max(peak, float(np.max(np.abs(info["w_sensor"]))))
 
         reward = self.reward_fn(
             t_prev,
@@ -278,6 +319,9 @@ class ODEControlEnv(gym.Env):
             truncated,
             info,
         )
+
+        if not np.isfinite(reward):
+            raise FloatingPointError("Nonfinite environment reward")
 
         if hasattr(self.reward_fn, "last_reward_terms"):
             info["reward_terms"] = dict(self.reward_fn.last_reward_terms)
@@ -327,7 +371,7 @@ class ODEControlEnv(gym.Env):
 
         noisy_obs = obs.copy()
         if sensor_channels:
-            noisy_obs[:sensor_channels] += self.obs_noise_std * self.np_random.standard_normal(
+            noisy_obs[:sensor_channels] += self.obs_noise_std * self._measurement.standard_normal(
                 sensor_channels
             )
         return noisy_obs

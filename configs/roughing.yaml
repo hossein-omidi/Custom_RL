@@ -8,8 +8,8 @@ reward_id: productive
 # Optional local overrides (uncomment / edit as needed):
 # plant:
 #   ap_max: 12.0
-# reward:
-#   productivity_weight: 240.0
+reward:
+  productivity_weight: 500.0
 # train:
 #   total_timesteps: 1000000
 # noise:

@@ -50,58 +50,33 @@ DEFAULT_ENV_INITIAL_ETAD_STD = 0.0
 DEFAULT_ENV_MODAL_DAMPING_RATIO = 0.02
 
 # Reward scaling for the current flexible AL7075 face-milling task.
-# The hard displacement limit is now 3 mm (DEFAULT_ENV_W_LIMIT).  The dense
-# productivity term is multiplied by a smooth vibration gate, so high material
-# removal is rewarded only when the measured physical vibration is controlled.
-#
-# BALANCED vibration scales: the two constants below (w_scale, and
-# productivity_w_gate further down) were set to the arithmetic MIDPOINT between
-#   - the OLD tight values (w_scale=7.5e-4, w_gate=5e-4): smooth control, few
-#     early stops, but production heavily throttled; and
-#   - the high-production values (w_scale=2.25e-3, w_gate=1.5e-3): ~2x production
-#     but the reward landscape went flat, so the policy chattered omega/ap across
-#     a wide band and many rollouts stopped early.
-# The midpoint keeps a meaningful production increase over OLD while restoring a
-# steeper gate gradient (sharper reward optimum -> less control alternation) and a
-# ~2x higher displacement cost than the high-production setting.  Numerically
-# verified (free end, same physics): production 2000rpm/0.9mm & 2500rpm/1.5mm &
-# 2500rpm/2.2mm = OLD[0.18,0.25,0.23] -> BALANCED[0.26,0.50,0.57] -> HI[0.28,0.62,0.79];
-# gate over ap 0.9->2.2mm drops 0.85->0.51 (BALANCED, steep) vs 0.93->0.70 (HI, flat).
 DEFAULT_REWARD_W_SCALE = 1.5e-3          # displacement cost scale (midpoint of 7.5e-4 and 2.25e-3)
 DEFAULT_REWARD_WDOT_SCALE = 1.0          # 1 m/s velocity scale
-DEFAULT_REWARD_W_WEIGHT = 0.6
+DEFAULT_REWARD_W_WEIGHT = 0.4
 DEFAULT_REWARD_WDOT_WEIGHT = 0.02
 # Runtime reward defaults for the current roughing study.
 # The unified PPO trainer records these coefficients explicitly in its run
 # configuration. Its running_reward_scale scales only dense per-step terms;
 # pass-completion and failure/truncation adjustments remain unscaled.
-# Current runtime values: productivity=240, omega_cost=3, completion_bonus=1000,
-# termination/truncation_penalty=500, displacement_weight=0.6,
-# velocity_weight=0.02. Keep this comment aligned with the constants below.
-DEFAULT_REWARD_PRODUCTIVITY_WEIGHT = 240.0
-DEFAULT_REWARD_OMEGA_COST_WEIGHT = 3.0
-DEFAULT_REWARD_TERMINATION_PENALTY = 500.0
-DEFAULT_REWARD_TRUNCATION_PENALTY = 500.0
-DEFAULT_REWARD_PASS_COMPLETION_BONUS = 1000.0
+DEFAULT_REWARD_PRODUCTIVITY_WEIGHT = 500.0
+DEFAULT_REWARD_OMEGA_COST_WEIGHT = 0.0
+DEFAULT_REWARD_TERMINATION_PENALTY = 1000.0
+DEFAULT_REWARD_TRUNCATION_PENALTY = 425.0
+DEFAULT_REWARD_PASS_COMPLETION_BONUS = 200.0
 DEFAULT_REWARD_FAILURE_PROGRESS_PENALTY_WEIGHT = 1.0
 
 # Finishing uses a known axial depth, defaulting to the midpoint of its bounds.
 DEFAULT_FINISH_AP_MAX_MM = 2.0
 DEFAULT_FINISH_PRODUCTIVITY_WEIGHT = 40.0
 
-# Generalized safety-gated productivity:
-#   G = 1 / (1 + (w_rms/w_gate)^2 + beta*(wdot_rms/wdot_gate)^2)
-#   productivity = productivity_weight * normalized_MRR * G
+# The gate uses interval RMS. Roughing credits swept volume and finishing
+# credits speed-weighted progress at a fixed axial depth.
 DEFAULT_REWARD_PRODUCTIVITY_GATE_ENABLED = True
-# BALANCED (midpoint of old 5e-4 and high-production 1.5e-3): gate is at half
-# strength when w_rms ~ 1 mm (1/3 of the 3 mm hard limit), so productivity is
-# throttled well before chatter -- steering the policy off the unstable edge and
-# reducing the control alternation seen with the 1.5e-3 setting.
-DEFAULT_REWARD_PRODUCTIVITY_W_GATE = 1.0e-3
+DEFAULT_REWARD_PRODUCTIVITY_W_GATE = 1.5e-3
 DEFAULT_REWARD_PRODUCTIVITY_WDOT_GATE = 1.0
 DEFAULT_REWARD_PRODUCTIVITY_WDOT_GATE_WEIGHT = 0.05
 DEFAULT_REWARD_PRODUCTIVITY_GATE_POWER = 2.0
-DEFAULT_REWARD_PRODUCTIVITY_GATE_MIN = 0.0
+DEFAULT_REWARD_PRODUCTIVITY_GATE_MIN = 0.1
 
 
 def _translate_legacy_depth_kwargs(kwargs: dict[str, Any]) -> None:
@@ -116,6 +91,35 @@ def _translate_legacy_depth_kwargs(kwargs: dict[str, Any]) -> None:
     else:
         kwargs.pop("ac_max", None)
 
+
+DEFAULT_PRODUCTIVE_REWARD_KWARGS = {
+    "w_weight": DEFAULT_REWARD_W_WEIGHT,
+    "wdot_weight": DEFAULT_REWARD_WDOT_WEIGHT,
+    "w_scale": DEFAULT_REWARD_W_SCALE,
+    "wdot_scale": DEFAULT_REWARD_WDOT_SCALE,
+    "action_weight": 0.0,
+    "negative_ap_weight": 2.0,
+    "ap_action_weight": 0.0,
+    "alive_bonus": 0.0,
+    "require_physical_info": True,
+    "w_clip": None,
+    "wdot_clip": None,
+    "ap_productive_target": 0.5,
+    "include_ae_in_productivity": True,
+    "productivity_weight": DEFAULT_REWARD_PRODUCTIVITY_WEIGHT,
+    "omega_cost_weight": DEFAULT_REWARD_OMEGA_COST_WEIGHT,
+    "termination_penalty": DEFAULT_REWARD_TERMINATION_PENALTY,
+    "truncation_penalty": DEFAULT_REWARD_TRUNCATION_PENALTY,
+    "pass_completion_bonus": DEFAULT_REWARD_PASS_COMPLETION_BONUS,
+    "failure_progress_penalty_weight": DEFAULT_REWARD_FAILURE_PROGRESS_PENALTY_WEIGHT,
+    "productivity_gate_enabled": DEFAULT_REWARD_PRODUCTIVITY_GATE_ENABLED,
+    "productivity_w_gate": DEFAULT_REWARD_PRODUCTIVITY_W_GATE,
+    "productivity_wdot_gate": DEFAULT_REWARD_PRODUCTIVITY_WDOT_GATE,
+    "productivity_wdot_gate_weight": DEFAULT_REWARD_PRODUCTIVITY_WDOT_GATE_WEIGHT,
+    "productivity_gate_power": DEFAULT_REWARD_PRODUCTIVITY_GATE_POWER,
+    "productivity_gate_min": DEFAULT_REWARD_PRODUCTIVITY_GATE_MIN,
+    "running_reward_scale": 1.0 / 24.0,
+}
 
 def gym_make_plate(env_id: str, **env_kwargs: Any) -> gym.Env:
     """``gym.make`` wrapper that correctly forwards the episode step cap.
@@ -367,33 +371,13 @@ def make_plate_env(**kwargs: Any) -> ODEControlEnv:
     reward_kwargs.setdefault("ae_max", plant.ae_max)
     reward_kwargs.setdefault("ae_default", plant.ae_default)
 
-    # Reward vibration scales are stricter than the plant termination limits.
-    # Do not set default clipping here; DenseProductivePlateReward leaves
-    # vibration costs unclipped unless the user explicitly supplies w_clip/wdot_clip.
-    reward_kwargs.setdefault("w_scale", DEFAULT_REWARD_W_SCALE)
-    reward_kwargs.setdefault("wdot_scale", DEFAULT_REWARD_WDOT_SCALE)
-    reward_kwargs.setdefault("w_weight", DEFAULT_REWARD_W_WEIGHT)
-    reward_kwargs.setdefault("wdot_weight", DEFAULT_REWARD_WDOT_WEIGHT)
-    reward_kwargs.setdefault("productivity_weight", DEFAULT_REWARD_PRODUCTIVITY_WEIGHT)
-    reward_kwargs.setdefault("omega_cost_weight", DEFAULT_REWARD_OMEGA_COST_WEIGHT)
-    reward_kwargs.setdefault("productivity_gate_enabled", DEFAULT_REWARD_PRODUCTIVITY_GATE_ENABLED)
-    reward_kwargs.setdefault("productivity_w_gate", DEFAULT_REWARD_PRODUCTIVITY_W_GATE)
-    reward_kwargs.setdefault("productivity_wdot_gate", DEFAULT_REWARD_PRODUCTIVITY_WDOT_GATE)
-    reward_kwargs.setdefault(
-        "productivity_wdot_gate_weight",
-        DEFAULT_REWARD_PRODUCTIVITY_WDOT_GATE_WEIGHT,
-    )
-    reward_kwargs.setdefault("productivity_gate_power", DEFAULT_REWARD_PRODUCTIVITY_GATE_POWER)
-    reward_kwargs.setdefault("productivity_gate_min", DEFAULT_REWARD_PRODUCTIVITY_GATE_MIN)
-    reward_kwargs.setdefault("termination_penalty", DEFAULT_REWARD_TERMINATION_PENALTY)
-    reward_kwargs.setdefault("truncation_penalty", DEFAULT_REWARD_TRUNCATION_PENALTY)
-    reward_kwargs.setdefault("pass_completion_bonus", DEFAULT_REWARD_PASS_COMPLETION_BONUS)
-    reward_kwargs.setdefault(
-        "failure_progress_penalty_weight",
-        DEFAULT_REWARD_FAILURE_PROGRESS_PENALTY_WEIGHT,
-    )
-    # Strict by default: reward must use physical sensor signals supplied in info.
-    reward_kwargs.setdefault("require_physical_info", True)
+    # Shared production defaults; explicit caller values remain authoritative.
+    if reward_id in {"dense", "productive"} and not plant.control_ap:
+        reward_kwargs.setdefault("productivity_weight", DEFAULT_FINISH_PRODUCTIVITY_WEIGHT)
+    for key, value in DEFAULT_PRODUCTIVE_REWARD_KWARGS.items():
+        if key == "running_reward_scale":
+            value *= step_dt / 1e-3
+        reward_kwargs.setdefault(key, value)
 
     reward_fn = get_plate_reward(reward_id, **reward_kwargs)
 

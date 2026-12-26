@@ -56,7 +56,13 @@ def _load_yaml(path: Path) -> dict[str, Any]:
             "PyYAML is required for experiment configs. "
             "Install with: pip install pyyaml"
         ) from exc
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    class StrictLoader(yaml.SafeLoader):
+        def construct_mapping(self, node, deep=False):
+            result = super().construct_mapping(node, deep)
+            if len(result) != len(node.value):
+                raise ValueError(f"Duplicate YAML key in {path} near line {node.start_mark.line + 1}")
+            return result
+    data = yaml.load(path.read_text(encoding="utf-8"), Loader=StrictLoader)
     if data is None:
         return {}
     if not isinstance(data, dict):
@@ -91,17 +97,36 @@ def _load_experiment_config(path: Path, *, _stack: tuple[Path, ...] = ()) -> dic
     return _deep_merge(_load_experiment_config(parent, _stack=_stack + (path,)), raw)
 
 
+_TIMING = set("dt n_substeps controller_hold_env_steps max_episode_steps".split())
+_TRAIN = set(("total_timesteps n_envs vec_env start_method device progress_bar learning_rate "
+              "final_learning_rate n_steps batch_size n_epochs gamma gae_lambda clip_range "
+              "final_clip_range n_eval_episodes eval_freq checkpoint_freq callback_eval_seed").split())
+
+
+def _check_eval(values):
+    if not isinstance(values, dict):
+        raise ValueError("evaluation must be a mapping")
+    for key, value in values.items():
+        if key in {"overwrite", "prefer_final"}:
+            if type(value) is not bool:
+                raise ValueError(f"Expected boolean evaluation.{key}")
+        elif key not in {"n_episodes", "n_mc", "evaluation_seed"} or type(value) is not int or value < int(key != "evaluation_seed"):
+            raise ValueError(f"Unknown or invalid evaluation.{key}")
+
+
 def _flatten_train_cfg(cfg: dict[str, Any]) -> dict[str, Any]:
     """Lift nested timing/train/noise keys to the flat trainer CLI namespace."""
     flat = dict(cfg)
-    for section in ("timing", "train"):
-        block = flat.pop(section, None)
-        if isinstance(block, dict):
-            for key, value in block.items():
-                flat.setdefault(key, value)
+    for section, allowed in (("timing", _TIMING), ("train", _TRAIN)):
+        block = flat.pop(section, {})
+        if not isinstance(block, dict) or set(block) - allowed or set(block) & flat.keys():
+            raise ValueError(f"Invalid, unknown or duplicate {section} settings: {block}")
+        flat.update(block)
     # Keep the noise map for environment validation and expose the two CLI flags.
     for key, value in resolve_noise_flags(flat).items():
-        flat.setdefault(key, value)
+        if key in flat:
+            raise ValueError(f"Duplicate noise setting {key}")
+        flat[key] = value
     # Plant ap_max also drives finishing CLI --ap-max when present.
     plant = flat.get("plant")
     if isinstance(plant, dict) and flat.get("ap_max") is None and plant.get("ap_max") is not None:
@@ -150,6 +175,14 @@ def _bool_flag(name: str, value: bool) -> list[str]:
 
 def _config_to_train_argv(cfg: dict[str, Any], overrides: argparse.Namespace) -> list[str]:
     """Translate YAML + CLI overrides into train_ppo_unified.py argv."""
+    allowed = _TRAIN | _TIMING | set(("seeds env_id reward_id reward output_root run_name plant noise "
+                                      "evaluation mpc ap_max ap_fixed randomize_y0 dynamics_uncertainty_std").split())
+    if set(cfg) - allowed:
+        raise ValueError(f"Unknown PPO options: {sorted(set(cfg) - allowed)}")
+    _check_eval(cfg.get("evaluation", {}))
+    for key in ("progress_bar", "randomize_y0"):
+        if key in cfg and type(cfg[key]) is not bool:
+            raise ValueError(f"{key} must be a boolean")
     merged = dict(cfg)
     # Resolve plant/noise/reward into actual Gym kwargs. Never let a reward map
     # accidentally reach --reward (which expects an ID string).
@@ -159,6 +192,8 @@ def _config_to_train_argv(cfg: dict[str, Any], overrides: argparse.Namespace) ->
         merged.setdefault("reward_id", reward_cfg)
     elif reward_cfg is not None and not isinstance(reward_cfg, dict):
         raise ValueError("reward must be a mapping or a legacy ID string")
+    if merged.get("env_id") not in {"CustomODEPlate-v0", "CustomODEPlateFinish-v0"}:
+        raise ValueError("Specify a registered PPO milling env_id")
     if not merged.get("reward_id"):
         raise ValueError("Set reward_id: productive/dense/etc in the YAML")
     evaluation = merged.pop("evaluation", None)
@@ -202,6 +237,8 @@ def _config_to_train_argv(cfg: dict[str, Any], overrides: argparse.Namespace) ->
         if value is not None:
             merged[key] = value
 
+    if merged["env_id"] != cfg["env_id"]:
+        raise ValueError("Use the YAML for the requested milling mode")
     if getattr(overrides, "reward", None) is not None:
         merged["reward_id"] = overrides.reward
     if getattr(overrides, "randomize_y0", None) is not None:
@@ -214,7 +251,9 @@ def _config_to_train_argv(cfg: dict[str, Any], overrides: argparse.Namespace) ->
     seeds = merged.get("seeds", [0])
     if isinstance(seeds, int):
         seeds = [seeds]
-    argv.extend(["--seeds", *[str(int(s)) for s in seeds]])
+    if not isinstance(seeds, list) or not seeds or any(type(s) is not int for s in seeds):
+        raise ValueError("Expected integer training seeds")
+    argv.extend(["--seeds", *[str(s) for s in seeds]])
 
     def add_opt(flag: str, key: str, *, as_bool: bool = False, condition: bool = True) -> None:
         if not condition:
@@ -229,6 +268,11 @@ def _config_to_train_argv(cfg: dict[str, Any], overrides: argparse.Namespace) ->
             argv.extend([flag, str(value)])
 
     is_finishing = str(merged.get("env_id", "") or "") == "CustomODEPlateFinish-v0"
+    if not is_finishing:
+        if "ap_fixed" in merged or "ap_fixed" in extras or getattr(overrides, "ap_max", None) is not None:
+            raise ValueError("Use plant.ap_max for roughing and omit ap_fixed")
+        if "ap_max" in merged and merged["ap_max"] != extras.get("ap_max"):
+            raise ValueError("Set roughing depth bounds in plant.ap_max")
     add_opt("--env-id", "env_id")
     add_opt("--reward", "reward_id")
     # The trainer validates and stores the exact forwarded environment settings.
@@ -332,6 +376,9 @@ def _eval_settings_from_run(run_dir: Path, cfg_eval: dict[str, Any]) -> list[str
         "--n-mc",
         str(int(cfg_eval.get("n_mc", 5))),
     ]
+    _check_eval(cfg_eval)
+    if "evaluation_seed" in cfg_eval:
+        argv.extend(["--evaluation-seed", str(cfg_eval["evaluation_seed"])])
     if cfg_eval.get("overwrite", True):
         argv.append("--overwrite")
     if cfg_eval.get("prefer_final", False):
@@ -362,7 +409,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     if frozen.is_file():
         cfg_eval = dict(_load_yaml(frozen).get("evaluation") or {})
     if args.config:
-        cfg_eval.update(_load_yaml(Path(args.config).expanduser().resolve()).get("evaluation") or {})
+        cfg_eval.update(_load_experiment_config(Path(args.config).expanduser().resolve()).get("evaluation") or {})
 
     # CLI overrides for eval intensity
     if args.n_episodes is not None:

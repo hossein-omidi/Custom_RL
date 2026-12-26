@@ -911,7 +911,13 @@ class PlatePlant(ODEPlant):
             info["ap_fixed_mm"] = float(self._episode_ap)
         return x0, info
 
-    def termination(self, t: float, x: np.ndarray) -> tuple[bool, bool, dict[str, Any]]:
+    def termination_with_interval_peak(self, t: float, x: np.ndarray, peak: float):
+        """Check accepted-substep peak at the environment safety cadence."""
+        if not np.isfinite(peak) or peak < 0:
+            raise FloatingPointError("Invalid interval displacement peak")
+        return self.termination(t, x, interval_peak=peak)
+
+    def termination(self, t: float, x: np.ndarray, *, interval_peak: float | None = None) -> tuple[bool, bool, dict[str, Any]]:
         x = np.asarray(x, dtype=np.float64).reshape(-1)
         info: dict[str, Any] = {}
 
@@ -965,11 +971,14 @@ class PlatePlant(ODEPlant):
         # before terminating (default 1 = immediate, the previous behavior).
         reached_end = self._feed_distance_m >= self._pass_feed_end_m
         w_sensor, _ = self.modal_to_physical(x)
-        if np.any(np.abs(w_sensor) >= self.w_limit):
+        peak = float(np.max(np.abs(w_sensor)))
+        if interval_peak is not None:
+            peak = max(peak, interval_peak)
+        if peak >= self.w_limit:
             self._w_violation_streak += 1
             if reached_end or self._w_violation_streak >= self.w_limit_grace_steps:
                 info["termination_reason"] = "excessive_sensor_displacement"
-                info["max_displacement_m"] = float(np.max(np.abs(w_sensor)))
+                info["max_displacement_m"] = peak
                 return True, False, info
         else:
             self._w_violation_streak = 0

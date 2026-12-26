@@ -11,6 +11,7 @@ from unittest.mock import patch
 import numpy as np
 import matplotlib
 matplotlib.use('Agg')
+import matplotlib.pyplot  # Load before patch.dict restores the module registry.
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -103,6 +104,7 @@ class FakeEnv:
         w=.001 * (1.+self.i/10.) + (self.seed%3) * .00001
         obs=np.array([w, 0., 0., 0.])
         info={'t':self.i*.001, 'w_sensor':[w], 'wdot_sensor':[0.],
+              'interval_sensor_mean_square':[w*w, 0.], 'max_displacement_m':2*w,
               'cutter_x':self.i*.01, 'cutter_y':self.yy,
               'feed_progress':self.i/6., 'termination_reason':'pass_completed' if self.i==6 else None,
               'pass_completed':self.i==6, 'F_total_N':[1.,2.,3.],
@@ -241,6 +243,7 @@ class PipelineContracts(unittest.TestCase):
                         self.assertEqual(r['reset_info']['x_modal'], [r['seed'] * 1e-9, 0.])
                         self.assertEqual(r['summary']['duration_s'],.006)
                         self.assertGreater(r['summary']['rms_w_m'],0.)
+                        self.assertGreater(r['summary']['max_abs_w_m'],.003)
             self.assertTrue((out/'physical_outcomes_scenarios.csv').exists())
             self.assertTrue((out/'physical_outcomes_replicas.csv').exists())
             plots.mkdir()

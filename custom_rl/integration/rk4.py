@@ -153,6 +153,7 @@ def integrate(
     *,
     history_module: Optional[Any] = None,
     commit_history: bool = True,
+    accepted_callback: Optional[Callable[[float, Array], None]] = None,
 ) -> Array:
     """
     Integrate an ODE for ``n_steps`` fixed RK4 steps with constant control.
@@ -180,6 +181,8 @@ def integrate(
             commit_history=commit_history,
         )
         t += dt
+        if accepted_callback is not None:
+            accepted_callback(t, x)
 
     return x
 
