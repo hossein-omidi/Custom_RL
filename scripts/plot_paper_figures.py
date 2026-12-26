@@ -207,6 +207,8 @@ def load_episodes(traj_dir: Path, seeds: list[int]) -> list[EpisodeData]:
             payload = json.load(f)
 
         for ep in payload:
+            if len(ep.get("runs") or []) > 1:
+                raise ValueError("This legacy plotter uses only replica zero. Use scripts/plot_results.py for MC.")
             record = primary_episode_record(ep)
             metadata = dict(ep.get("metadata", {}))
 
@@ -291,7 +293,8 @@ def _nan_mean_std(values: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarra
     std = np.full(values.shape[1], np.nan, dtype=np.float64)
     if np.any(valid):
         mean[valid] = np.nanmean(values[:, valid], axis=0)
-        std[valid] = np.nanstd(values[:, valid], axis=0)
+        enough = np.isfinite(values).sum(axis=0) > 1
+        std[enough] = np.nanstd(values[:, enough], axis=0, ddof=1)
     return mean, std, valid
 
 
@@ -372,14 +375,13 @@ def figure_learning_curve(
         curves.append(np.interp(step_grid, steps, returns_ext))
 
     matrix = np.asarray(curves, dtype=np.float64)
-    mean_r = np.mean(matrix, axis=0)
-    std_r = np.std(matrix, axis=0)
-
     if smooth > 1:
-        k = min(smooth, max(len(mean_r) // 4, 1))
-        kernel = np.ones(k) / k
-        mean_r = np.convolve(mean_r, kernel, mode="same")
-        std_r = np.convolve(std_r, kernel, mode="same")
+        k = min(smooth, max(matrix.shape[1] // 4, 1))
+        # Apply the same trailing filter to each seed before measuring spread.
+        matrix = np.lib.stride_tricks.sliding_window_view(matrix, k, axis=1).mean(axis=-1)
+        step_grid = step_grid[k-1:]
+    mean_r = matrix.mean(axis=0)
+    std_r = matrix.std(axis=0, ddof=1) if len(matrix) > 1 else np.full_like(mean_r, np.nan)
 
     fig, ax = plt.subplots(figsize=(3.5, 2.6))
     ax.fill_between(
@@ -988,14 +990,16 @@ def write_metrics_summary(episodes: list[EpisodeData], out_dir: Path) -> None:
         metrics["seeds"][str(seed)] = {
             "n_episodes": len(eps),
             "mean_return": float(np.mean(returns)),
-            "std_return": float(np.std(returns)),
+            "std_return": float(np.std(returns, ddof=1)) if len(returns) > 1 else None,
             "pass_completion_rate": n_pass / len(eps),
         }
 
+    policy_means = [r["mean_return"] for r in metrics["seeds"].values()]
     metrics["aggregate"] = {
         "n_episodes": len(episodes),
-        "mean_return": float(np.mean(all_returns)),
-        "std_return": float(np.std(all_returns)),
+        "mean_return": float(np.mean(policy_means)),
+        "std_return": float(np.std(policy_means, ddof=1)) if len(policy_means) > 1 else None,
+        "sd_unit": "training seed means",
         "pass_completion_rate": pass_complete / len(episodes),
     }
 

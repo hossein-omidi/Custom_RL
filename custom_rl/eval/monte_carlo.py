@@ -26,9 +26,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 
-# Shaded MC bands use mean +/- k*std.  The previous code used k=3 and this is
-# kept for backward-compatible plots.
-MC_BAND_STD_MULT = 3.0
+# Descriptive sample spread, consistent with the PPO plotter.
+MC_BAND_STD_MULT = 1.0
 
 
 def physical_w_from_info_or_obs(
@@ -229,36 +228,18 @@ def aggregate_mc_sensor_runs(
     ss = np.nansum((stacked - mean)**2, axis=0)
     std = np.sqrt(np.divide(ss, count - 1, where=count > 1,
                             out=np.full_like(mean, np.nan)))
-    times = _build_common_times(times_runs, max_len, default_dt=default_dt)
-    return times, mean, std, len(runs_2d)
-
-
-def _build_common_times(
-    times_runs: list[np.ndarray] | None,
-    max_len: int,
-    *,
-    default_dt: float,
-) -> np.ndarray:
-    """Build a shared time axis for Monte Carlo plots."""
-    if max_len <= 0:
-        return np.zeros(0, dtype=np.float64)
-
     if times_runs:
-        valid = _non_empty_arrays(times_runs)
-        if valid:
-            ref = np.asarray(valid[0], dtype=np.float64).reshape(-1)
-            if ref.size >= max_len:
-                return ref[:max_len]
-            if ref.size > 1:
-                dt = float(np.nanmedian(np.diff(ref)))
-                if not np.isfinite(dt) or dt <= 0.0:
-                    dt = float(default_dt)
-            else:
-                dt = float(default_dt)
-            t0 = float(ref[0]) if ref.size else 0.0
-            return t0 + np.arange(max_len, dtype=np.float64) * dt
-
-    return np.arange(max_len, dtype=np.float64) * float(default_dt)
+        if len(times_runs) != len(runs) or len(valid_runs) != len(runs):
+            raise ValueError("Missing MC samples or clocks")
+        clocks = [np.asarray(t, dtype=float).reshape(-1) for t in times_runs]
+        times = max(clocks, key=len)
+        if (not np.isfinite(times).all() or np.any(np.diff(times) <= 0)
+                or any(len(t) != len(v) or not np.array_equal(times[:len(t)], t)
+                       for t, v in zip(clocks, runs_2d))):
+            raise ValueError("Index aggregation requires a shared physical time grid")
+    else:
+        times = np.arange(max_len, dtype=float) * default_dt
+    return times, mean, std, len(runs_2d)
 
 
 def plot_mc_sensor_bands(

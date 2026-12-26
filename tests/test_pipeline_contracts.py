@@ -128,6 +128,37 @@ class PipelineContracts(unittest.TestCase):
             cls.ev=load('rechecked_evaluator','eval_policy.py')
             cls.pl=load('rechecked_plotter','plot_results.py')
 
+    def test_hierarchical_statistics_and_missing_scenarios(self):
+        rows = [dict(training_seed=k, scenario_index=j, rms_w_m_mean=x)
+                for k, line in enumerate([[1.,3.],[4.,8.]]) for j,x in enumerate(line)]
+        policies, across = self.ev._policy_statistics(rows, [0,1], 2)
+        self.assertEqual([p["mean"] for p in policies], [2.,6.])
+        self.assertAlmostEqual(policies[0]["scenario_sample_sd"], np.sqrt(2))
+        self.assertEqual(across[0]["mean"], 4.)
+        self.assertAlmostEqual(across[0]["seed_sample_sd"], np.sqrt(8))
+        with self.assertRaises(ValueError):
+            self.ev._policy_statistics(rows[:-1], [0,1], 2)
+        one, single = self.ev._policy_statistics(rows[:1], [0], 1)
+        self.assertIsNone(single[0]["seed_sample_sd"])
+        self.assertIsNone(one[0]["scenario_sample_sd"])
+
+    def test_observed_checkpoints_and_singleton_endpoint(self):
+        grid, mean, sd = self.ev._aggregate_scalar_mc_runs([[1.,2.],[3.]], [[1.,2.],[1.]], 1.)
+        np.testing.assert_allclose(grid,[1.])
+        np.testing.assert_allclose(mean,[2.])
+        np.testing.assert_allclose(sd,[np.sqrt(2)])
+        with self.assertRaises(ValueError):
+            self.pl._align_seed_learning_curves({0:(np.array([1]),np.ones((1,2))),
+                                                  1:(np.array([2]),np.ones((1,2)))})
+        with self.assertRaises(ValueError):
+            self.pl._same_mc_scenario([{"seed":42},{"seed":42}],{}, "CustomODEPlate-v0")
+
+    def test_exact_held_action_clock(self):
+        t = np.cumsum(np.full(300, .001))
+        x = np.arange(len(t))
+        values, _ = self.pl._pad_time_series([x,x], [t,t], kind="action")
+        np.testing.assert_array_equal(values[0,:,0], x)
+
     def test_time_aligned_interpolation_and_no_extrapolation(self):
         a,b=self.pl._pad_time_series(
             [np.array([[0.], [1.], [2.]]),np.array([[0.], [2.]])],
@@ -205,6 +236,9 @@ class PipelineContracts(unittest.TestCase):
                 with patch.object(sys,'argv',argv):
                     self.assertEqual(self.ev.main(),0)
                 episode=json.loads((out/'trajectories_seed0.json').read_text())[0]
+                if stride == 1:
+                    self.pl.plot_trajectory_summary(out, out, [0])
+                    self.assertTrue((out/'trajectory_actions_physical_seed0_episode0.pdf').exists())
                 cases.append(episode)
             for a,b in zip(cases[0]['runs'],cases[1]['runs']):
                 for key in ['return','rms_w_m','max_abs_w_m','rms_force_N',
@@ -252,7 +286,9 @@ class PipelineContracts(unittest.TestCase):
             self.pl.plot_physical_outcomes(out,plots,[0,1])
             self.assertTrue((plots/'figure1_ppo_learning_curve.pdf').exists())
             self.assertTrue((plots/'figure2_ppo_physical_outcomes.pdf').exists())
-            self.assertTrue((plots/'trajectory_actions_physical_seed0_episode0.pdf').exists())
+            # A stride of two omits decisions. Do not fabricate a held input.
+            self.assertFalse((plots/'trajectory_actions_physical_seed0_episode0.pdf').exists())
+            self.assertTrue((out/'physical_outcomes_across_seeds.csv').exists())
             # A 6-ms synthetic episode is shorter than the declared 50-ms RMS
             # window; the research plotter correctly declines to make that figure.
 

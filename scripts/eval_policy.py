@@ -391,32 +391,48 @@ def _aggregate_scalar_mc_runs(
     times_runs: list[np.ndarray],
     default_dt: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Align scalar MC traces on their common time interval and return mean/sample SD."""
-    valid = []
-    for values, times in zip(values_runs, times_runs):
-        values = np.asarray(values, dtype=np.float64).reshape(-1)
-        times = np.asarray(times, dtype=np.float64).reshape(-1)
-        n = min(values.size, times.size)
-        if n < 2:
-            continue
-        values, times = values[:n], times[:n]
-        finite = np.isfinite(values) & np.isfinite(times)
-        values, times = values[finite], times[finite]
-        if values.size >= 2 and np.all(np.diff(times) > 0.0):
-            valid.append((values, times))
-    if not valid:
-        return np.asarray([], dtype=np.float64), np.asarray([], dtype=np.float64), np.asarray([], dtype=np.float64)
-    dt = float(default_dt) if default_dt > 0 else float(np.median([np.median(np.diff(t)) for _, t in valid]))
-    start = max(float(t[0]) for _, t in valid)
-    end = min(float(t[-1]) for _, t in valid)
-    if end <= start:
-        return np.asarray([], dtype=np.float64), np.asarray([], dtype=np.float64), np.asarray([], dtype=np.float64)
-    grid = np.arange(start, end + 0.5 * dt, dt, dtype=np.float64)
-    grid = grid[grid <= end + 1e-12]
-    aligned = np.vstack([np.interp(grid, t, v) for v, t in valid])
-    mean = np.mean(aligned, axis=0)
-    std = np.std(aligned, axis=0, ddof=1) if aligned.shape[0] > 1 else np.full_like(mean, np.nan)
-    return grid, mean, std
+    """Use only actually recorded, common endpoints, including singleton runs."""
+    if len(values_runs) != len(times_runs) or not values_runs:
+        raise ValueError("Missing MC trace or clock")
+    clocks = [np.asarray(t, dtype=float) for t in times_runs]
+    grid = clocks[0]
+    for values, t in zip(values_runs, clocks):
+        if (not len(t) or t.shape != np.shape(values) or not np.isfinite(t).all()
+                or not np.isfinite(values).all() or np.any(np.diff(t) <= 0)):
+            raise ValueError("Invalid MC trace")
+        if not np.array_equal(grid, t):
+            grid = np.intersect1d(grid, t, assume_unique=True)
+    aligned = np.stack([np.asarray(v)[np.searchsorted(t, grid)]
+                        for v, t in zip(values_runs, clocks)])
+    sd = aligned.std(axis=0, ddof=1) if len(aligned) > 1 else np.full(grid.shape, np.nan)
+    return grid, aligned.mean(axis=0), sd
+
+
+def _policy_statistics(rows, seeds, n_scenarios):
+    """Equally weight scenario means, then estimate spread across trained policies."""
+    keys = [k for k in rows[0] if k.endswith(("_mean", "_fraction"))]
+    per_seed = []
+    for seed in seeds:
+        group = [r for r in rows if r["training_seed"] == seed]
+        if len(group) != n_scenarios or {r["scenario_index"] for r in group} != set(range(n_scenarios)):
+            raise ValueError(f"Incomplete or duplicated scenarios for seed {seed}")
+        for key in keys:
+            values = [r[key] for r in group]
+            if all(v is None for v in values):
+                continue
+            if None in values or not np.isfinite(values).all():
+                raise ValueError(f"Incomplete outcome {key}")
+            per_seed.append(dict(training_seed=seed, metric=key.removesuffix("_mean"),
+                                 n_scenarios=n_scenarios, mean=float(np.mean(values)),
+                                 scenario_sample_sd=float(np.std(values, ddof=1)) if n_scenarios > 1 else None))
+    overall = []
+    for metric in sorted({r["metric"] for r in per_seed}):
+        values = [r["mean"] for r in per_seed if r["metric"] == metric]
+        if len(values) != len(seeds):
+            raise ValueError(f"Missing policy outcome {metric}")
+        overall.append(dict(metric=metric, n_seeds=len(values), mean=float(np.mean(values)),
+                            seed_sample_sd=float(np.std(values, ddof=1)) if len(values) > 1 else None))
+    return per_seed, overall
 
 
 def make_registered_plate_env(_env_id: str = ENV_ID, **env_kwargs: Any) -> gym.Env:
@@ -1281,6 +1297,7 @@ def main() -> int:
                     )
                     mc_summary.update(
                         {
+                            "signal": "maximum absolute endpoint displacement across sensors on common saved times",
                             "max_abs_w_mean": mean_w.tolist(),
                             "max_abs_w_std": [float(x) if np.isfinite(x) else None for x in std_w],
                             "times": times_agg.tolist(),
@@ -1383,7 +1400,12 @@ def main() -> int:
         episodes = json.loads(path.read_text(encoding="utf-8"))
         for episode in episodes:
             summaries = []
-            for run in episode["runs"]:
+            runs = episode["runs"]
+            if (len(runs) != args.n_mc or len({r["seed"] for r in runs}) != args.n_mc
+                    or {r["mc_index"] for r in runs} != set(range(args.n_mc))
+                    or len({r["y_line_m"] for r in runs}) != 1):
+                raise ValueError("Invalid replica identities or varying milling line")
+            for run in runs:
                 summ = run["summary"]
                 summaries.append(summ)
                 replica_rows.append({
@@ -1420,6 +1442,9 @@ def main() -> int:
                          "final_feed_progress", "final_pass_progress"):
                 values = np.asarray([x.get(name) if x.get(name) is not None else np.nan for x in summaries], dtype=float)
                 finite = values[np.isfinite(values)]
+                if finite.size != len(summaries) and not (
+                        name == "depth_total_variation_mm" and args.env_id == ENV_ID_FINISHING and finite.size == 0):
+                    raise ValueError(f"Incomplete physical metric {name} for policy {seed}")
                 row[name + "_n"] = int(finite.size)
                 row[name + "_mean"] = float(np.mean(finite)) if finite.size else None
                 row[name + "_sample_sd"] = float(np.std(finite, ddof=1)) if finite.size > 1 else None
@@ -1427,9 +1452,14 @@ def main() -> int:
             row["safety_count"] = episode["mc_summary"]["safety_count"]
             row["truncated_count"] = episode["mc_summary"]["truncated_count"]
             row["unproductive_count"] = sum(r["termination_reason"] == "unproductive_pass" for r in episode["runs"])
+            for cause in ("safety", "unproductive", "truncated"):
+                row[cause + "_fraction"] = row[cause + "_count"] / len(summaries)
             scenario_rows.append(row)
 
+    per_seed, overall = _policy_statistics(scenario_rows, seeds, args.n_episodes)
     for filename, rows in (
+        ("physical_outcomes_policies.csv", per_seed),
+        ("physical_outcomes_across_seeds.csv", overall),
         ("physical_outcomes_replicas.csv", replica_rows),
         ("physical_outcomes_scenarios.csv", scenario_rows),
     ):

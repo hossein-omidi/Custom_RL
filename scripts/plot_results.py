@@ -8,8 +8,6 @@ import json
 import sys
 from pathlib import Path
 
-from matplotlib.lines import Line2D
-from matplotlib.patches import Patch
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -55,38 +53,14 @@ def _load_evaluation_history(log_dir: Path, seed: int) -> tuple[np.ndarray, np.n
             timesteps = np.asarray(data["timesteps"], dtype=np.float64).reshape(-1)
             results = np.asarray(data["results"], dtype=np.float64)
     except Exception as exc:
-        print(f"Warning: could not read evaluation history for seed {seed}: {exc}")
-        return None
-
+        raise ValueError(f"Unreadable checkpoint history {path}") from exc
     if results.ndim == 1:
         results = results.reshape(-1, 1)
-    if results.ndim != 2 or results.shape[0] != timesteps.size:
-        print(
-            f"Warning: invalid evaluations.npz shapes for seed {seed}: "
-            f"timesteps={timesteps.shape}, results={results.shape}."
-        )
-        return None
-
-    # Treat both NaN and +/-inf episode returns as missing observations.
-    results = np.where(np.isfinite(results), results, np.nan)
-    valid_rows = np.isfinite(timesteps) & np.any(np.isfinite(results), axis=1)
-    timesteps = timesteps[valid_rows]
-    results = results[valid_rows]
-    if timesteps.size == 0:
-        print(f"Warning: no finite evaluation returns for seed {seed}.")
-        return None
-
-    order = np.argsort(timesteps, kind="stable")
-    timesteps = timesteps[order]
-    results = results[order]
-
-    # If a resumed/merged run contains duplicate checkpoint steps, keep the
-    # last recorded row for each step rather than counting it twice.
-    last_index_by_step: dict[float, int] = {}
-    for index, step in enumerate(timesteps):
-        last_index_by_step[float(step)] = index
-    keep = np.asarray(sorted(last_index_by_step.values()), dtype=int)
-    return timesteps[keep], results[keep]
+    if (results.ndim != 2 or results.shape[0] != timesteps.size or not results.size
+            or not np.isfinite(results).all() or not np.isfinite(timesteps).all()
+            or np.any(np.diff(timesteps) <= 0)):
+        raise ValueError(f"Invalid or incomplete checkpoint history {path}")
+    return timesteps, results
 
 
 def _align_seed_learning_curves(
@@ -96,6 +70,8 @@ def _align_seed_learning_curves(
     if len(histories) < 2:
         return None
 
+    if len({r.shape[1] for _, r in histories.values()}) != 1:
+        raise ValueError("Validation episode counts differ across policies")
     means = {
         seed: np.nanmean(results, axis=1)
         for seed, (_, results) in histories.items()
@@ -113,26 +89,7 @@ def _align_seed_learning_curves(
             rows.append(means[seed][indices])
         return common_steps, np.asarray(rows, dtype=np.float64), False
 
-    # Different evaluation schedules are unusual for a single unified run.
-    # If they occur, interpolate only over the common observed interval.
-    lower = max(float(steps[0]) for steps in step_arrays)
-    upper = min(float(steps[-1]) for steps in step_arrays)
-    if upper < lower:
-        return None
-    grid = np.unique(
-        np.concatenate(
-            [steps[(steps >= lower) & (steps <= upper)] for steps in step_arrays]
-        )
-    )
-    if grid.size == 0:
-        return None
-    matrix = np.vstack(
-        [
-            np.interp(grid, histories[seed][0], means[seed])
-            for seed in sorted(histories)
-        ]
-    )
-    return grid, matrix, True
+    raise ValueError("No common measured checkpoints across policies")
 
 
 def _write_figure1_data(
@@ -187,15 +144,13 @@ def plot_learning_curve(
 ) -> None:
     """Create Figure 1 from raw EvalCallback returns, not Monitor training returns.
 
-    Each seed line is the mean of that policy's evaluation episodes at a
-    checkpoint. Individual episode returns are shown as markers. The shaded
-    band is ±1 *sample* standard deviation across the seed-level means.
-
-    ``smooth`` is retained for CLI/API compatibility; this scientific figure
-    intentionally does not smooth or otherwise alter the checkpoint values.
+    Average validation episodes within policy before computing between-policy SD.
+    Use only observed common checkpoints. Raw values remain in the CSV.
     """
     del smooth
     histories: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    if len(seeds) != len(set(seeds)):
+        raise ValueError("Duplicate training seeds")
     for seed in seeds:
         history = _load_evaluation_history(log_dir, seed)
         if history is not None:
@@ -208,100 +163,25 @@ def plot_learning_curve(
     missing = [seed for seed in seeds if seed not in histories]
     if missing:
         print(f"Figure 1 warning: missing evaluation history for seed(s) {missing}.")
-    if len(histories) != 3:
-        print(
-            f"Figure 1 note: found {len(histories)} training seed(s); the target figure "
-            "uses three independent seeds. The shaded sample-SD band requires at least two."
-        )
-
-    colors = plt.rcParams["axes.prop_cycle"].by_key().get("color", ["C0", "C1", "C2"])
-    color_by_seed = {seed: colors[i % len(colors)] for i, seed in enumerate(sorted(histories))}
-
     fig, ax = plt.subplots(figsize=(9.2, 5.8))
     aligned = _align_seed_learning_curves(histories)
-    legend_handles: list = []
-
-    if aligned is not None:
-        band_steps, seed_mean_matrix, interpolated = aligned
-        across_seed_mean = np.mean(seed_mean_matrix, axis=0)
-        across_seed_std = np.std(seed_mean_matrix, axis=0, ddof=1)
-        ax.fill_between(
-            band_steps,
-            across_seed_mean - across_seed_std,
-            across_seed_mean + across_seed_std,
-            color="0.55",
-            alpha=0.20,
-            linewidth=0,
-            zorder=1,
-        )
-        legend_handles.append(
-            Patch(
-                facecolor="0.55",
-                alpha=0.20,
-                label=f"Across-seed mean ± 1 sample SD (n={len(histories)})",
-            )
-        )
-        if interpolated:
-            print(
-                "Figure 1 note: seed checkpoint grids did not match exactly; "
-                "the between-seed band was interpolated only within their shared range."
-            )
+    if aligned is None:
+        steps, returns = next(iter(histories.values()))
+        mean = returns.mean(axis=1)
     else:
-        print("Figure 1 note: fewer than two comparable seed histories; no across-seed SD band was drawn.")
-
-    for seed in sorted(histories):
-        steps, results = histories[seed]
-        seed_means = np.nanmean(results, axis=1)
-        color = color_by_seed[seed]
-        n_eval = results.shape[1]
-
-        ax.plot(
-            steps,
-            seed_means,
-            color=color,
-            linewidth=2.0,
-            marker=None,
-            zorder=4,
-            label=f"Seed {seed}: mean of {n_eval} eval episodes",
-        )
-
-        raw_x = np.repeat(steps, results.shape[1])
-        raw_y = results.reshape(-1)
-        finite = np.isfinite(raw_x) & np.isfinite(raw_y)
-        ax.scatter(
-            raw_x[finite],
-            raw_y[finite],
-            s=24,
-            marker="o",
-            facecolors=color,
-            edgecolors=color,
-            linewidths=0.5,
-            alpha=0.42,
-            zorder=3,
-            label="_nolegend_",
-        )
-        legend_handles.append(
-            Line2D([0], [0], color=color, linewidth=2.0,
-                   label=f"Seed {seed}: mean of {n_eval} eval episodes")
-        )
-
-    legend_handles.append(
-        Line2D([0], [0], linestyle="none", marker="o", markersize=5,
-               markerfacecolor="0.45", markeredgecolor="0.45", alpha=0.55,
-               label="Individual evaluation episode returns")
-    )
-
+        steps, matrix, _ = aligned
+        mean, sd = matrix.mean(axis=0), matrix.std(axis=0, ddof=1)
+        ax.fill_between(steps, mean - sd, mean + sd, color="C0", alpha=.2,
+                        label="±1 sample SD across training seeds")
+        if len(steps) == 1:
+            ax.errorbar(steps, mean, yerr=sd, color="C0", capsize=4)
+    ax.plot(steps, mean, "o-", markersize=3, color="C0",
+            label=f"Mean validation return ({len(histories)} policies)")
     ax.set_xlabel("PPO controller transitions")
-    ax.set_ylabel("Evaluation episode return")
-    ax.set_title(f"PPO learning curve: {len(histories)} independent training policies")
+    ax.set_ylabel("Validation episode return")
+    ax.set_title("PPO validation at measured checkpoints")
     ax.grid(True, alpha=0.25)
-    ax.legend(handles=legend_handles, loc="best", frameon=False, fontsize=8)
-    fig.text(
-        0.5, 0.006,
-        "Band: ±1 sample SD across seed-level means (not a 95% CI); "
-        "spread also reflects stochastic EvalCallback evaluation conditions.",
-        ha="center", va="bottom", fontsize=7.5,
-    )
+    ax.legend(frameon=False)
     fig.tight_layout(rect=(0, 0.035, 1, 1))
 
     out_png = out_dir / "figure1_ppo_learning_curve.png"
@@ -394,25 +274,29 @@ def _plot_seed_metric(
     label_suffix: str = "",
     show_missing: bool = True,
 ) -> int:
-    """Plot one TensorBoard scalar for each seed; return number of plotted runs."""
-    plotted = 0
-    for seed in seeds:
-        series = scalar_data.get(seed, {}).get(tag)
-        if series is None:
-            continue
-        steps, values = series
-        ax.plot(
-            steps,
-            values,
-            color=color_by_seed[seed],
-            linewidth=1.5,
-            linestyle=linestyle,
-            label=f"Seed {seed}{label_suffix}",
-        )
-        plotted += 1
-    if plotted == 0 and show_missing:
-        ax.text(0.5, 0.5, f"Metric not found: {tag}", ha="center", va="center", transform=ax.transAxes)
-    return plotted
+    """Summarize identical training steps across seeds, never across time."""
+    runs = [scalar_data[k][tag] for k in seeds if tag in scalar_data.get(k, {})]
+    if not runs:
+        if show_missing:
+            ax.text(.5, .5, f"Metric unavailable {tag}", ha="center", transform=ax.transAxes)
+        return 0
+    steps = runs[0][0]
+    for t, _ in runs[1:]:
+        steps = np.intersect1d(steps, t)
+    if not len(steps):
+        print(f"No shared logged steps for {tag}")
+        return 0
+    matrix = np.stack([v[np.searchsorted(t, steps)] for t, v in runs])
+    mean = matrix.mean(axis=0)
+    color = "C1" if tag == "train/clip_fraction" else "C0"
+    label = f"{label_suffix.strip()} mean (n={len(runs)})"
+    if len(runs) > 1:
+        sd = matrix.std(axis=0, ddof=1)
+        ax.fill_between(steps, mean-sd, mean+sd, color=color, alpha=.15)
+        label += " ± 1 seed SD"
+    ax.plot(steps, mean, color=color, lw=1.5, linestyle=linestyle,
+            marker="." if len(steps) == 1 else None, label=label)
+    return len(runs)
 
 
 def _read_target_kl(log_dir: Path, seeds: list[int]) -> float | None:
@@ -436,7 +320,7 @@ def plot_training_diagnostics(log_dir: Path, out_dir: Path, seeds: list[int]) ->
 
     Panels: rolling training episode return, critic explained variance, policy
     update size (approximate KL + clip fraction), and continuous-policy action
-    standard deviation. Every curve remains separated by training seed.
+    standard deviation. Summaries use matched steps across logged training seeds.
     """
     scalar_data: dict[int, dict[str, tuple[np.ndarray, np.ndarray]]] = {}
     try:
@@ -763,7 +647,7 @@ def plot_state_trajectories(
             ax.set_xlabel(x_label)
 
     band_text = f"mean ± {PLOT_STD_MULT:g} SD across {S.shape[0]} MC runs" if S.shape[0] > 1 else "single evaluation rollout"
-    fig.suptitle(f"Physical sensor response — {band_text}")
+    fig.suptitle(f"Signed sensor response (first replica) — {band_text}")
     fig.tight_layout()
 
     out_path = out_dir / f"trajectory_physical_sensor_response{suffix}.png"
@@ -917,11 +801,11 @@ def plot_action_trajectories(
 
 PROCESS_PLOT_SPECS = [
     ("cutter_x", "Cutter x-position (m)"),
-    ("cutter_y", "Milling line y-position (m)"),
+
     ("feed_progress", "Feed progress"),
-    ("omega_rpm", "Spindle speed (rpm)"),
-    ("ap_mm", "Axial depth of cut ap (mm)"),
-    ("ae_mm", "Radial immersion ae (mm)"),
+
+    ("F_mag_N", "Resultant force at step end (N)"),
+
     ("mean_chip_mm", "Mean chip thickness (mm)"),
     ("max_chip_mm", "Max chip thickness (mm)"),
 ]
@@ -1011,7 +895,10 @@ def _same_mc_scenario(runs: list[dict], episode: dict, env_id: str) -> tuple[boo
     """Check that MC replicas share the same physical scenario before averaging."""
     if len(runs) <= 1:
         return True, ""
-    for key in ("y_line_m", "ap_mm"):
+    identifiers = [r.get("seed") for r in runs]
+    if any(x is not None for x in identifiers) and (None in identifiers or len(set(identifiers)) != len(runs)):
+        raise ValueError("Duplicate or missing MC reset seed")
+    for key in (("y_line_m", "ap_mm") if env_id == "CustomODEPlateFinish-v0" else ("y_line_m",)):
         values = [_scenario_value(run, episode, key) for run in runs]
         if key == "y_line_m" and any(value is None for value in values):
             return False, "milling-line position is not recorded for every MC replica"
@@ -1039,13 +926,17 @@ def _pad_time_series(
     """
     if kind not in {"continuous", "action"}:
         raise ValueError(f"Unknown time-series interpolation kind: {kind}")
+    if len(series) != len(times):
+        raise ValueError("Unpaired MC traces and timestamps")
     valid_runs = []
     for values, t in zip(series, times):
         values = np.asarray(values, dtype=np.float64)
         t = np.asarray(t, dtype=np.float64).reshape(-1)
         if values.ndim == 1:
             values = values.reshape(-1, 1)
-        n = min(values.shape[0], t.size)
+        if values.shape[0] != t.size:
+            raise ValueError("Trace and time lengths differ")
+        n = t.size
         if n <= 0:
             continue
         values, t = values[:n], t[:n]
@@ -1067,23 +958,20 @@ def _pad_time_series(
             values, times0 = values[indices], times0[indices]
         return values[np.newaxis, :, :], times0[np.newaxis, :]
 
-    # Use the slowest observed cadence to avoid artificially increasing
-    # time resolution; cap display points without modifying raw records.
-    increments = [float(np.median(np.diff(t))) for _, t in valid_runs if len(t) > 1]
-    if not increments:
-        return None, None
-    dt = max(increments)
-    earliest = min(float(t[0]) for _, t in valid_runs)
-    latest = max(float(t[-1]) for _, t in valid_runs)
-    if latest <= earliest:
-        return None, None
-    point_count = int(np.ceil((latest - earliest) / dt)) + 1
-    if point_count > MAX_PLOTTED_TIME_POINTS:
-        dt = (latest - earliest) / (MAX_PLOTTED_TIME_POINTS - 1)
-        print("Plot note: time grid coarsened for display; do not infer vibration frequency content from this figure.")
-    grid = np.arange(earliest, latest + dt * 0.25, dt, dtype=np.float64)
-    if grid[-1] < latest - 0.1 * dt:
-        grid = np.append(grid, latest)
+    # Keep exact timestamps for a shared simulator clock. A reconstructed
+    # arange can shift a held action by one step through roundoff.
+    ref = max((t for _, t in valid_runs), key=len)
+    if all(np.array_equal(t, ref[:len(t)]) for _, t in valid_runs):
+        grid = ref
+    else:
+        increments = [np.median(np.diff(t)) for _, t in valid_runs if len(t) > 1]
+        first = min(t[0] for _, t in valid_runs)
+        last = max(t[-1] for _, t in valid_runs)
+        dt = max(increments, default=last-first)
+        dt = max(dt, (last-first)/(MAX_PLOTTED_TIME_POINTS-1))
+        grid = np.r_[np.arange(first, last, dt), last]
+    if grid.size > MAX_PLOTTED_TIME_POINTS:
+        grid = grid[np.linspace(0, grid.size-1, MAX_PLOTTED_TIME_POINTS, dtype=int)]
     out = np.full((len(valid_runs), len(grid), int(expected_dim)), np.nan, dtype=np.float64)
     for i, (values, t) in enumerate(valid_runs):
         # No extrapolation, particularly beyond an earlier safety termination.
@@ -1101,7 +989,7 @@ def _pad_time_series(
                 out[i, supported, j] = signal[np.clip(indices, 0, len(t) - 1)]
             else:
                 if np.sum(finite) >= 2:
-                    out[i, supported, j] = np.interp(q, t[finite], signal[finite], left=np.nan, right=np.nan)
+                    out[i, supported, j] = np.interp(q, t, signal, left=np.nan, right=np.nan)
                 elif np.sum(finite) == 1:
                     close = np.isclose(q, t[finite][0], rtol=1e-8, atol=1e-10)
                     positions = np.where(supported)[0][close]
@@ -1204,6 +1092,11 @@ def plot_trajectory_summary(
             metadata = episode.get("metadata", {})
             env_id = _episode_env_id(episode)
             runs = episode.get("runs") or [episode]
+            if episode.get("n_mc", len(runs)) != len(runs):
+                raise ValueError("Incomplete MC episode")
+            if metadata.get("trajectory_record_every", 1) > 1 or any(r.get("rewards_are_subsampled") for r in runs):
+                print(f"Skipping decimated traces for seed {seed}, scenario {ep_index}. Use full-step outcomes.")
+                continue
             same_scenario, reason = _same_mc_scenario(runs, episode, env_id)
             if not same_scenario:
                 print(
@@ -1215,7 +1108,8 @@ def plot_trajectory_summary(
             S, T, A, TA, P, PT, plot_metadata, process_keys = _collect_episode_mc_arrays(episode)
             suffix = f"_seed{seed}_episode{ep_index}"
             if S is not None:
-                plot_state_trajectories(S, T, plot_metadata, out_dir, suffix=suffix)
+                # Signed oscillations can cancel across replicas. Show replica 0 alone.
+                plot_state_trajectories(S[:1], T[:1], plot_metadata, out_dir, suffix=suffix)
                 plot_vibration_rms_envelope(episode, plot_metadata, out_dir, suffix=suffix)
             if A is not None:
                 plot_action_trajectories(A, TA, plot_metadata, out_dir, suffix=suffix)
@@ -1254,6 +1148,11 @@ def plot_vibration_rms_envelope(
     n_sensors = int(metadata.get("n_sensors", 0))
     if n_sensors <= 0:
         return
+    sources = [r.get("reward_terms") or [] for r in runs]
+    interval = any(any(d.get("vibration_signal_source") == "physical_interval" for d in terms)
+                   for terms in sources)
+    if interval:
+        n_sensors = 1  # already averaged in mean-square space across sensors
     rms_runs = []
     rms_times = []
     for run in runs:
@@ -1261,7 +1160,14 @@ def plot_vibration_rms_envelope(
         wrapped["metadata"] = metadata
         signal = _physical_signals_from_episode(wrapped)
         t = np.asarray(run.get("times", []), dtype=float).reshape(-1)
-        n = min(len(signal), len(t))
+        if interval:
+            terms = run.get("reward_terms", [])
+            if len(terms) != len(t) or any(d.get("vibration_signal_source") != "physical_interval" for d in terms):
+                raise ValueError("Incomplete interval RMS history")
+            signal = np.asarray([d["w_rms_m"] for d in terms], dtype=float)[:, None]
+        n = len(t)
+        if len(signal) != n or not np.isfinite(signal).all():
+            raise ValueError("Missing or invalid RMS samples")
         if n < 5 or signal.ndim != 2 or signal.shape[1] < n_sensors:
             continue
         signal, t = signal[:n], t[:n]
@@ -1270,13 +1176,17 @@ def plot_vibration_rms_envelope(
             print(f"RMS envelope skipped {suffix}: invalid physical-time samples.")
             return
         dt = float(np.median(intervals))
+        if not np.allclose(intervals, dt, rtol=1e-6, atol=1e-12):
+            raise ValueError("RMS requires a uniform physical clock")
         if dt > window_s / 5.0:
             print(f"RMS envelope skipped {suffix}: recorded dt={dt:g} s is too coarse for {window_s:g} s window.")
             return
         n_window = max(5, int(round(window_s / dt)))
         envelopes = np.column_stack([_windowed_rms(signal[:, j], n_window) for j in range(n_sensors)])
-        rms_runs.append(envelopes)
-        rms_times.append(t)
+        # A trailing window cannot be reported before it is complete.
+        if n >= n_window:
+            rms_runs.append(envelopes[n_window-1:])
+            rms_times.append(t[n_window-1:])
     if len(rms_runs) != len(runs):
         print(f"RMS envelope skipped {suffix}: physical signal/time missing for one or more MC replicas.")
         return
@@ -1294,11 +1204,13 @@ def plot_vibration_rms_envelope(
         ax.plot(grid[valid], means[valid], linewidth=1.4, color="C0")
         band = valid & np.isfinite(sds)
         if R.shape[0] > 1 and np.any(band):
-            ax.fill_between(grid[band], means[band]-sds[band], means[band]+sds[band], alpha=0.25, color="C0")
-        ax.set_ylabel(f"Sensor {j+1} RMS (µm)")
+            ax.fill_between(grid, means-sds, means+sds, where=band, alpha=0.25, color="C0")
+        ax.set_ylabel("All-sensor RMS (µm)" if interval else f"Sensor {j+1} RMS (µm)")
         ax.grid(True, alpha=0.25)
     axes[-1].set_xlabel(label)
-    fig.suptitle(f"Sliding displacement RMS ({window_s*1000:g}-ms window; across-MC mean ± 1 SD)")
+    source = "Interval" if interval else "Endpoint"
+    spread = "MC mean ± 1 sample SD" if len(runs) > 1 else "single rollout"
+    fig.suptitle(f"{source} displacement RMS ({n_window*dt*1000:g} ms), {spread}")
     fig.tight_layout()
     out = out_dir / f"trajectory_displacement_rms{suffix}.png"
     fig.savefig(out, dpi=300, bbox_inches="tight")
@@ -1385,7 +1297,9 @@ def plot_physical_outcomes(traj_dir: Path, out_dir: Path, seeds: list[int]) -> N
             if sd_field is not None:
                 err = np.asarray([float(r[sd_field]) if r.get(sd_field) not in (None, "") else np.nan for r in rows], dtype=float) * scale
                 if np.any(np.isfinite(err)):
-                    ax.errorbar(x, y, yerr=np.where(np.isfinite(err), err, 0.0),
+                    valid = np.isfinite(err)
+                    ax.scatter(x[~valid], y[~valid], s=20, color=color)
+                    ax.errorbar(x[valid], y[valid], yerr=err[valid],
                                 fmt="o", markersize=4.5, elinewidth=1, capsize=2,
                                 color=color, label=f"Seed {seed}")
                 else:
@@ -1483,7 +1397,14 @@ def plot_reliability_selection(log_dir: Path, out_dir: Path, seeds: list[int]) -
             h = histories[seed]
             if key not in h:
                 continue
-            ax.plot(h["timesteps"], h[key], marker="o", markersize=3,
+            y = h[key]
+            if key == "median_completed_volume_mm3":
+                if "pass_completion_rate" not in h:
+                    continue
+                y = np.where(h["pass_completion_rate"] > 0, y, np.nan)
+                if not np.isfinite(y).any():
+                    continue
+            ax.plot(h["timesteps"], y, marker="o", markersize=3,
                     linewidth=1.3, color=colors[index % len(colors)], label=f"Seed {seed}")
             plotted = True
         ax.set_title(title)
