@@ -647,6 +647,7 @@ class FaceMilling:
         t_delay_s: Optional[float] = None,
         tau_s: Optional[float] = None,
         delay_available: bool = True,
+        phase_geometry=None,  # (phase, current xy, delayed xy, interior phase)
     ):
         """
         Compute global face-milling force and diagnostic quantities.
@@ -692,8 +693,15 @@ class FaceMilling:
         tau = self.tooth_period(omega_rad_s) if tau_s is None else max(float(tau_s), 0.0)
         theta_s, theta_e = self.entry_exit_angles(ae_mm)
 
-        xc, yc = self.cutter_point(t, omega_rad_s)
-        if delay_available and self.USE_DELAYED_CUTTER_POSITION_FOR_REGEN:
+        if phase_geometry is not None:
+            phase, (xc, yc), (xc_delay, yc_delay), interior = phase_geometry
+        else:
+            phase = self.spindle_phase(t, omega_rad_s)
+            xc, yc = self.cutter_point(t, omega_rad_s)
+        if phase_geometry is not None:
+            if not delay_available:
+                xc_delay, yc_delay = xc, yc
+        elif delay_available and self.USE_DELAYED_CUTTER_POSITION_FOR_REGEN:
             t_delay = max(t - tau, 0.0) if t_delay_s is None else max(float(t_delay_s), 0.0)
             xc_delay, yc_delay = self.cutter_point(t_delay, omega_rad_s)
         else:
@@ -719,7 +727,7 @@ class FaceMilling:
         rel_vel_now = self.relative_velocity_mm_s(x_modal, xc, yc, phi_components=phi_now)
 
         phi_pitch = 2.0 * np.pi / float(self.N)
-        theta_base = self.spindle_phase(t, omega_rad_s) + float(self.theta0)
+        theta_base = phase + float(self.theta0)
         theta_values = np.zeros(int(self.N), dtype=np.float64)
         engagement = np.zeros(int(self.N), dtype=bool)
         chip_raw = np.zeros(int(self.N), dtype=np.float64)
@@ -739,7 +747,10 @@ class FaceMilling:
             theta = (theta_base + i * phi_pitch) % (2.0 * np.pi)
             theta_values[i] = theta
 
-            is_engaged = self._engaged(theta, theta_s, theta_e)
+            # A split RK segment uses the one-sided engagement at both ends.
+            gate_angle = theta if phase_geometry is None else (
+                interior + self.theta0 + i * phi_pitch) % (2 * np.pi)
+            is_engaged = self._engaged(gate_angle, theta_s, theta_e)
             if point:
                 # Radial direction follows the negative radial force column.
                 dx, dy = self.D_mm / 2000 * np.array([np.sin(theta), np.cos(theta)])
@@ -917,6 +928,10 @@ class FaceMilling:
 
     def f_nonlinear2(self, t, x, u):
         Fk, _ = self.force_at(t, x, u)
+        return self.modal_rhs(x, Fk)
+
+    def modal_rhs(self, x, Fk):
+        """Physical derivative. Fk is already divided by modal mass."""
         eta = x[0::2]
         etad = x[1::2]
 

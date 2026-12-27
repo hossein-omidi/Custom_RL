@@ -1,0 +1,991 @@
+diff --git a/configs/base.yaml b/configs/base.yaml
+index 8bbf9e8..7638392 100644
+--- a/configs/base.yaml
++++ b/configs/base.yaml
+@@ -119,17 +119,17 @@ mpc:
+     n_modes: 3
+     n_delay: null
+     delay_tol: 1.0e-6
+-    dtheta_frac: 0.25
++    dtheta_frac: 0.05
+     sharp: 0.0
+     n_quad: 2
+     chip_eps: 0.002
+-    coll_deg: 2
++    coll_deg: 3
+     coll_ni: 1
+     omega_sampling_cap: true
+   controller:
+     mpc_horizon: 8
+     vibration_weight: 1.0
+-    prod_weight: 8.0
++    prod_weight: 1.0
+     terminal_weight: 1.0
+     omega_rate: 20000.0
+     ap_rate: 20.0
+diff --git a/scripts/MPC/mpc_face_milling_chatgpt_V4.py b/scripts/MPC/mpc_face_milling_chatgpt_V4.py
+index b6ef7e2..2c191f0 100644
+--- a/scripts/MPC/mpc_face_milling_chatgpt_V4.py
++++ b/scripts/MPC/mpc_face_milling_chatgpt_V4.py
+@@ -1,21 +1,9 @@
+ """Phase-domain pseudospectral output-feedback NMPC + MHE for face-milling chatter.
+ 
+-This code implements the reduced-order phase-domain model that has been
+-independently validated against the full Gym plant under prescribed step
+-and sinusoidal forcing (see validate_model_accuracy.py).
+-
+-The model retains the exact structural core:
+-    ddeta = -2*zeta*wn*v - wn^2*eta - lam*eta^3 + q_f
+-    q_f = phi * Fz / M_modal
+-
+-The phase transformation d/dtheta = (1/omega)d/dt is exact.
+-The regenerative delay is represented via a transport PDE, discretised
+-with a pseudospectral collocation (Chebyshev-Lobatto) – this is APPROX 1.
+-The force law uses the same Ka, Kae, kr, and smooth regularisation as
+-in the validator (APPROX 2/3).
+-
+-All approximations are quantified in the validation script, and the model
+-is differentiable (CasADi) for use in gradient-based NMPC and MHE.
++The coupled membrane energy is restricted to the selected Gym modes.
++Transport, tooth averaging and phase collocation are approximations.
++v is physical velocity. dF is a common acceleration bias [m/s^2]
++projected by the tool shape, with regularization in nominal phase units.
+ """
+ 
+ from __future__ import annotations
+@@ -45,6 +33,7 @@ from custom_rl import DEFAULT_TRAJ_DIR, register_envs
+ from custom_rl.envs.registration import gym_make_plate
+ from custom_rl.eval.monte_carlo import face_milling_process_from_info
+ from custom_rl.eval.pipeline import plate_env_kwargs, plant_plot_metadata
++from custom_rl.plants.ritz_plate import restoring
+ from custom_rl.plants.plate import omega_to_rpm
+ 
+ MODAL_DISP_TO_MM = 1000.0
+@@ -82,8 +71,7 @@ class PhasePlant:
+     """Constants from the gym env, plus the phase-domain force coefficients.
+ 
+     This class is used by both the validation script and the MPC/MHE.
+-    The mode selection, structural parameters, and force coefficients are
+-    identical to those verified in validate_model_accuracy.py.
++    Structural data and axial cutting coefficients come from the Gym plant.
+     """
+ 
+     def __init__(self, env: gym.Env, n_modes: int | None = None) -> None:
+@@ -94,6 +82,9 @@ class PhasePlant:
+         # V4 is validated only for the axial (z) force projection, fixed ae,
+         # and no extra process-damping force. Silent model mismatch is forbidden.
+         unsupported = []
++        if not plant.force_module.USE_DELAYED_CUTTER_POSITION_FOR_REGEN:
++            unsupported.append("stationary delayed contact")
++        if plant.contact_model != "centre": unsupported.append("contact_model")
+         if getattr(plant, "control_ae", False): unsupported.append("control_ae")
+         if getattr(plant, "use_process_damping", False): unsupported.append("use_process_damping")
+         if getattr(plant, "force_projection_mode", "z") != "z": unsupported.append("force_projection_mode")
+@@ -121,7 +112,6 @@ class PhasePlant:
+ 
+         wn_full = _modal_array(plant.omega_vec, "omega_vec")
+         zeta_full = _modal_array(plant.zeta_vec, "zeta_vec")
+-        lam_full = _modal_array(plant.lambda_vec, "lambda_vec")
+         Mm_full = _modal_array(plant.M_modal, "M_modal")
+ 
+         Phi_full = np.asarray(plant.Phi, dtype=np.float64)
+@@ -137,14 +127,22 @@ class PhasePlant:
+         Pmat = np.array([self._phi_full(x, yc0) for x in xs])          # (41, K_full)
+         part = np.mean(Pmat**2, axis=0) / (Mm_full * wn_full**2)
+         self.participation = part / max(part.sum(), 1e-300)
+-        self.K = max(1, min(int(n_modes) if n_modes else K_full, K_full))
++        self.K = int(n_modes) if n_modes is not None else K_full
++        if not 1 <= self.K <= K_full:
++            raise ValueError("Invalid retained mode count")
+         self.sel = np.sort(np.argsort(-self.participation)[: self.K])
+         self.participation_kept = float(self.participation[self.sel].sum())
+ 
+         # Retained structural core (same arrays as the validator).
+         self.wn = wn_full[self.sel]
+         self.zeta = zeta_full[self.sel]
+-        self.lam = lam_full[self.sel]
++        pairs = (self.sel[:, None] * K_full + self.sel).ravel()
++        H = np.asarray(plant.membrane_H, dtype=float)
++        if (H.shape != (K_full**2, K_full**2) or not np.isfinite(H).all()
++                or np.any(Mm_full <= 0) or np.any(wn_full <= 0)
++                or not np.isfinite(Phi_full).all()):
++            raise ValueError("Invalid Gym structural data")
++        self.membrane_H = H[np.ix_(pairs, pairs)]
+         self.Mm = Mm_full[self.sel]
+         self.Phi = Phi_full[:, self.sel]
+         self.nS = int(self.Phi.shape[0])
+@@ -286,7 +284,7 @@ class PhasePlant:
+         return np.concatenate([self.Phi_pinv @ (y[: self.nS] * self.w_obs),
+                                self.Phi_pinv @ (y[self.nS:] * self.wd_obs)])
+ 
+-    # ---- verified reduced structural core -----------------------------------
++    # ---- reduced structural core -----------------------------------
+     def modal_force_accel(self, phi: np.ndarray, force_N: float) -> np.ndarray:
+         """Generalized modal acceleration from an axial force [N].
+ 
+@@ -302,7 +300,7 @@ class PhasePlant:
+                          modal_force_accel: np.ndarray | None = None) -> np.ndarray:
+         """Verified retained-mode physical-time acceleration core.
+ 
+-        ddeta = -2*zeta*wn*v - wn^2*eta - lambda*eta^3 + q_external.
++        ddeta = -2*zeta*wn*v - wn^2*eta - M^-1 grad(U_membrane) + q_external.
+         The phase-domain model uses this same quantity divided by omega.
+         """
+         eta = np.asarray(eta, dtype=np.float64).reshape(-1)
+@@ -315,7 +313,7 @@ class PhasePlant:
+             raise ValueError(f"Expected modal force acceleration length {self.K}, got {q.size}.")
+         return (-2.0 * self.zeta * self.wn * v
+                 - self.wn**2 * eta
+-                - self.lam * eta**3
++                - restoring(self.membrane_H, eta) / self.Mm
+                 + q)
+ 
+     # ---- modal acceleration of the prediction model (numpy twin of build_model) ----
+@@ -343,13 +341,13 @@ class PhasePlant:
+ 
+ 
+ # ===========================================================================
+-# do-mpc phase-domain model (verified structural core)
++# do-mpc phase-domain model (reduced structural core)
+ # ===========================================================================
+ def build_model(pp: PhasePlant, M: int, chip_eps: float,
+                 nq: int) -> tuple["do_mpc.model.Model", np.ndarray]:
+     """Build the CasADi model used by NMPC and MHE.
+ 
+-    This model is identical to the one validated in validate_model_accuracy.py.
++    The phase schedule supplies realized past and nominal future increments.
+     """
+     xi, D = cheb_lobatto_D(M)
+     nq = max(1, int(nq))
+@@ -373,32 +371,41 @@ def build_model(pp: PhasePlant, M: int, chip_eps: float,
+     gvec = model.set_variable("_tvp", "gvec", (ng, 1))     # quadrature weights
+     svec = model.set_variable("_tvp", "svec", (ng, 1))     # sin(theta_i)
+ 
++    # Reparameterize each recorded MHE interval onto one nominal step.
++    ratio = 1 + model.set_variable("_tvp", "phase_delta")
++    model.set_variable("_tvp", "previous_delta")
++    model.set_variable("_tvp", "progress")
+     wc = ca.mtimes(phi.T, eta)                 # cutter displacement now
+     wd = qh[M - 1]                             # = q(xi=1) : one tooth back
+ 
+     # Tooth-wise chip thickness [mm] at the quadrature nodes.
+     eps = float(chip_eps)
+-    h = pp.ft * svec + pp.kr * (wc - wd)
++    # Before the first tooth passage the plant uses static chip load.
++    startup = model.set_variable("_tvp", "startup")
++    h = pp.ft * svec + pp.kr * (1-startup) * (wc - wd)
+     root = ca.sqrt(h * h + eps * eps)
+     h_eff = 0.5 * (h + root)                   # -> max(h,0)   as eps -> 0
+     gate = 0.5 * (1.0 + h / root)              # -> 1{h>0}     as eps -> 0
+     Fz = ap * ca.sum1(gvec * (pp.Ka * h_eff + pp.Kae * gate))
+ 
+-    # VERIFIED STRUCTURAL CORE
++    # REDUCED STRUCTURAL CORE
+     modal_mass = ca.DM(pp.Mm.reshape(-1, 1))
+     qf = phi * (Fz / modal_mass)
+     wn = ca.DM(pp.wn.reshape(-1, 1))
+     zt = ca.DM(pp.zeta.reshape(-1, 1))
+-    lm = ca.DM(pp.lam.reshape(-1, 1))
+-    structural_acc = (-2.0 * zt * wn * v - wn**2 * eta - lm * eta**3 + qf)
++    # Differentiate the same reduced membrane energy used by the plant.
++    z = ca.kron(eta, eta)
++    energy = 0.5 * ca.dot(z, ca.DM(pp.membrane_H) @ z)
++    structural_acc = (-2 * zt * wn * v - wn**2 * eta
++                      - ca.gradient(energy, eta) / modal_mass + qf)
+ 
+     # Add model mismatch (used by MHE)
+     acc = structural_acc + dF * phi
+ 
+-    model.set_rhs("eta", v / omega, process_noise=False)
+-    model.set_rhs("v", acc / omega, process_noise=True)
++    model.set_rhs("eta", ratio * v / omega, process_noise=False)
++    model.set_rhs("v", ratio * acc / omega, process_noise=True)
+     # deterministic transport (history shift)
+-    model.set_rhs("qh", -(ca.DM(DII) @ qh + ca.DM(DI0.reshape(-1, 1)) * wc) / pp.p,
++    model.set_rhs("qh", -ratio * (ca.DM(DII) @ qh + ca.DM(DI0.reshape(-1, 1)) * wc) / pp.p,
+                   process_noise=False)
+     model.set_rhs("dF", ca.DM.zeros(1, 1), process_noise=True)
+ 
+@@ -412,7 +419,7 @@ def build_model(pp: PhasePlant, M: int, chip_eps: float,
+ 
+ 
+ # ===========================================================================
+-# TVP scheduling on the measured phase grid; past TVPs are interpolated
++# TVP scheduling on the measured phase grid; past intervals use recorded phase spans
+ # ===========================================================================
+ class PhaseSchedule:
+     """Future TVPs use known feed/phase geometry; past TVPs use actual records."""
+@@ -433,6 +440,8 @@ class PhaseSchedule:
+         self.theta, self.xc, self.yc = float(theta), float(xc), float(yc)
+         if self.phase_origin is None:
+             self.phase_origin = self.theta
++        if not np.isfinite([theta, xc, yc]).all():
++            raise FloatingPointError("Invalid phase schedule")
+         if self.hist and self.theta <= self.hist[-1][0]:
+             raise ValueError("Spindle phase history must be strictly increasing.")
+         self.hist.append((self.theta, self.xc, self.yc))
+@@ -443,13 +452,13 @@ class PhaseSchedule:
+         """TVPs k control intervals ahead (k<0 = behind) of the current phase."""
+         th = self.theta + k * self.dtheta
+         if k < 0 and self.hist:
+-            # The simulator holds an action over an INTEGER number of fine-time
+-            # steps, so past samples are not exactly separated by dtheta.
+-            # Interpolate spatial TVPs at the model's requested phase instead
+-            # of incorrectly treating the last Ne measurements as a uniform grid.
+-            past = np.asarray(self.hist, dtype=float)
+-            xc = float(np.interp(th, past[:, 0], past[:, 1]))
+-            yc = float(np.interp(th, past[:, 0], past[:, 2]))
++            if -k < len(self.hist):
++                th, xc, yc = self.hist[k-1]
++                span = self.hist[k][0] - th
++                g, s = self.pp.tooth_grid(th, span, self.nq)
++                return self.pp.phi_at(xc, yc), g, s
++            # Startup padding only. Reject estimates until the window is full.
++            xc, yc = self.hist[0][1:]
+         else:
+             xc = float(np.clip(self.xc + k * self.dtheta * self.dxc, 0.0, self.pp.L1))
+             yc = self.yc
+@@ -470,6 +479,16 @@ def mpc_tvp_fun(sched: PhaseSchedule, mpc):
+     def fun(t_now):
+         for k in range(Np + 1):
+             _fill_tvp(tmpl, k, *sched.at(k))
++            start = sched.theta - (sched.phase_origin or 0) + k*sched.dtheta
++            tmpl["_tvp", k, "startup"] = np.clip((sched.pp.p-start)/sched.dtheta, 0, 1)
++            plant = sched.pp.plant
++            feed = -(sched.theta - (sched.phase_origin or 0) + k*sched.dtheta)*sched.dxc
++            cut = max(0., min(feed - sched.dtheta*sched.dxc, plant._pass_feed_end_m)
++                      - max(feed, plant._pass_feed_start_m))
++            tmpl["_tvp", k, "progress"] = cut / plant._pass_length_m
++        if len(sched.hist) >= 2:
++            span = sched.hist[-1][0] - sched.hist[-2][0]
++            tmpl["_tvp", 0, "previous_delta"] = span / sched.dtheta - 1
+         return tmpl
+     return fun
+ 
+@@ -480,7 +499,13 @@ def mhe_tvp_fun(sched: PhaseSchedule, mhe):
+ 
+     def fun(t_now):
+         for k in range(Ne + 1):
+-            _fill_tvp(tmpl, k, *sched.at(k - Ne))
++            j = k - Ne
++            _fill_tvp(tmpl, k, *sched.at(j))
++            if j < 0 and -j < len(sched.hist):
++                span = sched.hist[j][0] - sched.hist[j-1][0]
++                start = sched.hist[j-1][0] - sched.phase_origin
++                tmpl["_tvp", k, "startup"] = np.clip((sched.pp.p-start)/span, 0, 1)
++                tmpl["_tvp", k, "phase_delta"] = span / sched.dtheta - 1
+         return tmpl
+     return fun
+ 
+@@ -529,9 +554,10 @@ def build_mpc(model, pp: PhasePlant, sched: PhaseSchedule, M: int, a: argparse.N
+     # a future phase-resolved force TVP.
+     mpc.settings.nl_cons_check_colloc_points = bool(a.nl_cons_collocation_check)
+     mpc.settings.store_full_solution = False
++    mpc.settings.store_lagr_multiplier = False
+     mpc.settings.nlpsol_opts = {
+         "ipopt.print_level": 0, "ipopt.sb": "yes", "print_time": 0,
+-        "ipopt.max_iter": int(a.max_iter),
++        "ipopt.tol": 1e-6, "ipopt.constr_viol_tol": 1e-7, "ipopt.mu_strategy": "adaptive", "ipopt.max_iter": int(a.max_iter),
+         "ipopt.max_wall_time": float(a.max_wall_time_s),
+         "ipopt.bound_relax_factor": 0.0,
+     }
+@@ -546,36 +572,36 @@ def build_mpc(model, pp: PhasePlant, sched: PhaseSchedule, M: int, a: argparse.N
+         raise ValueError("No admissible spindle speed after the phase-sampling cap.")
+ 
+     # ------------------------------------------------------------------
+-    # Two-term economic NMPC.  This is the physical-time analogue of the
+-    # environment reward: vibration cost minus gated material-removal benefit.
+-    # No preferred speed, no input-move or curvature penalties, no artificial
+-    # constant time reward, and no additional soft objective terms.
+-    # ------------------------------------------------------------------
+-    Phi = ca.DM(pp.Phi)
+-    ws = ca.mtimes(Phi, eta)
+-    vs = ca.mtimes(Phi, v)
+-    wc = ca.mtimes(model.tvp["phi"].T, eta)
+-    vc = ca.mtimes(model.tvp["phi"].T, v)
+-    n_locations = float(pp.nS + 1)
+-    w2 = (ca.sumsqr(ws) + wc**2) / n_locations
+-    v2 = (ca.sumsqr(vs) + vc**2) / n_locations
+-
+-    # Include cutter location because the regeneration acts at the MOVING tool;
+-    # the RL reward uses the stationary physical sensors only.  All scales and
+-    # the gate are otherwise taken from the actual environment reward object.
+-    vibration = (pp.reward_w_weight * w2 / pp.reward_w_scale**2
+-                 + pp.reward_v_weight * v2 / pp.reward_v_scale**2)
+-    gate = 1.0 / (1.0 + w2 / pp.reward_gate_w**2
+-                  + pp.reward_gate_v_weight * v2 / pp.reward_gate_v**2)
+-    # Nominal MRR ~ omega*a_p for fixed feed per tooth and radial engagement.
+-    # Normalize using PHYSICAL actuator maxima (no artificially preferred RPM).
+-    mrr = (omega / omega_hi) * (ap / max(pp.ap_max, 1e-12))
+-    l_time = (float(a.vibration_weight) * vibration
+-              - float(a.prod_weight) * mrr * gate)
+-    omega_reference = 0.5 * (pp.omega_min + omega_hi)
+-    # phase running cost = dt/dtheta * physical-time running cost.
+-    lterm = (omega_reference / omega) * l_time
+-    mterm = float(a.terminal_weight) * vibration
++    # Stage approximation to the productive Gym reward. Normalize all
++    # stages by the running scale for one reference-speed phase step.
++    r = pp.base.reward_fn
++    if r.w_clip is not None or r.wdot_clip is not None or pp.ap_min < 0:
++        raise ValueError("V4 requires unclipped productive reward and nonnegative depth")
++    w2 = ca.sumsqr(Phi @ eta) / pp.nS
++    v2 = ca.sumsqr(Phi @ v) / pp.nS
++    vibration = r.w_weight*w2/r.w_scale**2 + r.wdot_weight*v2/r.wdot_scale**2
++    gate = 1.0
++    if r.productivity_gate_enabled:
++        raw = 1/(1 + w2/r.productivity_w_gate**2
++                 + r.productivity_wdot_gate_weight*v2/r.productivity_wdot_gate**2)
++        gap = raw - r.productivity_gate_min
++        gate = r.productivity_gate_min + 0.5*(gap + ca.sqrt(gap**2 + 1e-16))
++    speed = (omega - pp.omega_min)/(pp.omega_max - pp.omega_min)
++    cost = (a.vibration_weight*vibration + r.omega_cost_weight*speed**2
++            + r.action_weight*(2*speed-1)**2 - r.alive_bonus)
++    if pp.control_ap:
++        depth_cmd = 2*(ap-pp.ap_min)/(pp.ap_max-pp.ap_min)-1
++        cost += (r.ap_action_weight + r.action_weight)*depth_cmd**2
++        score = ap / pp.ap_max
++    else:
++        score = omega / pp.omega_max
++    ref = (pp.omega_min + pp.omega_max)/2
++    scale = r.running_reward_scale * sched.dtheta / (ref * pp.env_dt)
++    if not np.isfinite(scale) or scale <= 0:
++        raise ValueError("Invalid running reward scale")
++    credit = r.productivity_weight * model.tvp["progress"] * gate * score
++    lterm = ref/omega * cost - a.prod_weight * credit / scale
++    mterm = a.terminal_weight * vibration
+     mpc.set_objective(lterm=lterm, mterm=mterm)
+     # do-mpc uses its rterm for action-increment penalties.  Explicitly zero.
+     mpc.set_rterm(omega=0.0, ap=0.0)
+@@ -605,7 +631,7 @@ def build_mpc(model, pp: PhasePlant, sched: PhaseSchedule, M: int, a: argparse.N
+     mpc.scaling["_x", "qh"] = 1e-3
+ 
+     # ------------------------------------------------------------------
+-    # Single HARD physical output envelope; no soft targets or preview tricks.
++    # Relax the inner margin only up to the physical envelope.
+     # Constraints remain nominal and collocation-point-limited, NOT a robust
+     # intersample safety guarantee.  The plant threshold remains unchanged.
+     # ------------------------------------------------------------------
+@@ -618,7 +644,8 @@ def build_mpc(model, pp: PhasePlant, sched: PhaseSchedule, M: int, a: argparse.N
+     if a.limit_cutter_w:
+         hard_constraints.extend([("wc_hard_up", wc), ("wc_hard_dn", -wc)])
+     for nm, ex in hard_constraints:
+-        mpc.set_nl_cons(nm, ex, ub=hard_marg, soft_constraint=False)
++        mpc.set_nl_cons(nm, ex, ub=hard_marg, soft_constraint=hard_marg < 1,
++                        penalty_term_cons=100., maximum_violation=1-hard_marg)
+ 
+     mpc.set_tvp_fun(mpc_tvp_fun(sched, mpc))
+ 
+@@ -633,6 +660,14 @@ def build_mpc(model, pp: PhasePlant, sched: PhaseSchedule, M: int, a: argparse.N
+     A_ap = float(a.ap_rate) * float(sched.dtheta)
+     Np = int(a.mpc_horizon)
+ 
++    # do-mpc stage constraints omit the terminal node.
++    eta_end = mpc.opt_x["_x", Np, 0, -1, "eta"] * 1e-3
++    end = Phi @ eta_end
++    if a.limit_cutter_w:
++        end = ca.vertcat(end, mpc.opt_p["_tvp", Np, "phi"].T @ eta_end)
++    mpc.nlp_cons.append(end / pp.w_limit)
++    mpc.nlp_cons_lb.append(-np.ones(end.shape))
++    mpc.nlp_cons_ub.append(np.ones(end.shape))
+     for k in range(Np):
+         om_k = mpc.opt_x["_u", k, 0, "omega"]
+         ap_k = mpc.opt_x["_u", k, 0, "ap"]
+@@ -648,13 +683,18 @@ def build_mpc(model, pp: PhasePlant, sched: PhaseSchedule, M: int, a: argparse.N
+         # between consecutive command applications (not the future hold).
+         c_om = ca.vertcat((om_k - om_prev) * om_prev,
+                           (om_prev - om_k) * om_prev)
+-        mpc.nlp_cons.append(c_om)
++        if k == 0:
++            elapsed = mpc.opt_p["_tvp", 0, "previous_delta"]
++            c_om -= A_om * elapsed
++        mpc.nlp_cons.append(c_om / max(A_om, 1.0))
+         mpc.nlp_cons_lb.append(np.full(c_om.shape, -np.inf))
+-        mpc.nlp_cons_ub.append(np.full(c_om.shape, A_om))
++        mpc.nlp_cons_ub.append(np.full(c_om.shape, A_om / max(A_om, 1.0)))
+ 
+         if ap_fixed is None:
+             c_ap = ca.vertcat((ap_k - ap_prev) * om_prev,
+                               (ap_prev - ap_k) * om_prev)
++            if k == 0:
++                c_ap -= A_ap * elapsed
+             mpc.nlp_cons.append(c_ap)
+             mpc.nlp_cons_lb.append(np.full(c_ap.shape, -np.inf))
+             mpc.nlp_cons_ub.append(np.full(c_ap.shape, A_ap))
+@@ -671,13 +711,15 @@ def build_mhe(model, pp: PhasePlant, sched: PhaseSchedule, M: int, a: argparse.N
+     mhe.settings.t_step = sched.dtheta
+     mhe.settings.n_horizon = int(a.mhe_horizon)
+     mhe.settings.meas_from_data = True
++    mhe.settings.store_full_solution = False
++    mhe.settings.store_lagr_multiplier = False
+     mhe.settings.state_discretization = "collocation"
+     mhe.settings.collocation_type = "radau"
+     mhe.settings.collocation_deg = int(a.coll_deg)
+     mhe.settings.collocation_ni = int(a.coll_ni)
+     mhe.settings.nlpsol_opts = {
+         "ipopt.print_level": 0, "ipopt.sb": "yes", "print_time": 0,
+-        "ipopt.max_iter": int(a.max_iter),
++        "ipopt.tol": 1e-6, "ipopt.constr_viol_tol": 1e-7, "ipopt.mu_strategy": "adaptive", "ipopt.max_iter": int(a.max_iter),
+         "ipopt.max_wall_time": float(a.max_wall_time_s),
+     }
+ 
+@@ -710,17 +752,45 @@ def build_mhe(model, pp: PhasePlant, sched: PhaseSchedule, M: int, a: argparse.N
+ # ===========================================================================
+ # Verification helpers (used by validation script)
+ # ===========================================================================
+-def delay_channel_error(pp: PhasePlant, M: int, n_om: int = 40) -> float:
+-    """max_nu |G_M(i nu) - exp(-i nu p)| over nu = omega_n/omega on the speed range."""
++def delay_channel_error(pp: PhasePlant, M: int, n_om: int = 1025) -> float:
++    """Sample the full nondimensional band, including DC and modal endpoints."""
+     _, D = cheb_lobatto_D(M)
+-    Aq = -D[1:, 1:] / pp.p
+-    Bq = -D[1:, 0] / pp.p
+-    eM = np.zeros(M)
+-    eM[-1] = 1.0
+-    oms = np.linspace(pp.omega_min, pp.omega_max, n_om)
+-    nus = np.unique(np.concatenate([pp.wn / om for om in oms]))
+-    return max(abs(eM @ np.linalg.solve(1j * nu * np.eye(M) - Aq, Bq)
+-                   - np.exp(-1j * nu * pp.p)) for nu in nus)
++    A, b = -D[1:, 1:], -D[1:, 0]
++    if np.max(np.linalg.eigvals(A).real) >= 0:
++        return np.inf
++    ends = pp.wn[:, None]*pp.p / np.array([pp.omega_min, pp.omega_max])
++    grid = np.unique(np.r_[np.linspace(0, ends.max(), max(n_om, int(64*ends.max()))),
++                           ends.ravel()])
++    eye = np.eye(M)
++    return max(abs(np.linalg.solve(1j*x*eye-A, b)[-1] - np.exp(-1j*x)) for x in grid)
++
++
++def radau_delay_error(pp, M, fraction, degree, elements):
++    """Nominal linear transport, sinusoidal boundary evaluated at Radau nodes.
++
++    In tooth-pitch units, one finite element maps z to P z + B u_nodes.
++    The harmonic steady response solves (exp(i*x*h) I - P) z = B u_nodes.
++    This tests temporal and spatial error together, excluding hold jitter.
++    """
++    _, D = cheb_lobatto_D(M)
++    A, b = -D[1:, 1:], -D[1:, :1]
++    h = fraction / elements
++    nodes = ca.collocation_points(degree, "radau")
++    C = np.asarray(ca.collocation_coeff(nodes)[0]).T
++    eye = np.eye(M)
++    lhs = np.kron(C[:, 1:], eye) - h*np.kron(np.eye(degree), A)
++    rhs = np.c_[-np.kron(C[:, :1], eye), h*np.kron(np.eye(degree), b)]
++    step = np.linalg.solve(lhs, rhs)[-M:]
++    P, B = step[:, :M], step[:, M:]
++    if np.max(np.abs(np.linalg.eigvals(P))) >= 1:
++        raise ValueError("Unstable discretized delay channel")
++    ends = pp.wn[:, None]*pp.p / np.array([pp.omega_min, pp.omega_max])
++    x = np.unique(np.r_[np.linspace(0, ends.max(), 4097), ends.ravel()])
++    def error(w):
++        drive = B @ np.exp(1j*w*h*np.asarray(nodes))
++        z = np.linalg.solve(np.exp(1j*w*h)*eye - P, drive)
++        return abs(z[-1] - np.exp(-1j*w))
++    return float(np.max([error(w) for w in x]))
+ 
+ 
+ def auto_delay_order(pp: PhasePlant, tol: float, M_min: int = 6, M_max: int = 48) -> int:
+@@ -728,7 +798,7 @@ def auto_delay_order(pp: PhasePlant, tol: float, M_min: int = 6, M_max: int = 48
+     for M in range(M_min, M_max + 1, 2):
+         if delay_channel_error(pp, M) <= tol:
+             return M
+-    return M_max
++    raise ValueError(f"Delay error exceeds {tol:g} through M={M_max}")
+ 
+ 
+ # ===========================================================================
+@@ -910,6 +980,18 @@ def _apply_mhe_delay_policy(x_hat: np.ndarray, *, policy: str, mhe_ready: bool,
+     return out, "pinv-fallback" if policy != "pinv" else "pinv"
+ 
+ 
++def _feasible(solver, tol=1e-6):
++    """Check primal residuals in the supplied NLP coordinates."""
++    for values, lower, upper in (
++        (solver.opt_g_num, solver.nlp_cons_lb, solver.nlp_cons_ub),
++        (solver.opt_x_num.cat, solver._lb_opt_x.cat, solver._ub_opt_x.cat),
++    ):
++        x, lo, hi = (np.asarray(t, dtype=float).ravel() for t in (values, lower, upper))
++        if not (np.isfinite(x).all() and (x >= lo-tol).all() and (x <= hi+tol).all()):
++            return False
++    return True
++
++
+ def run_episode(env, pp: PhasePlant, model, M, a, *, seed, reset_options, metadata):
+     plant = env.unwrapped.plant
+     K = pp.K
+@@ -924,10 +1006,15 @@ def run_episode(env, pp: PhasePlant, model, M, a, *, seed, reset_options, metada
+         raise RuntimeError("Invalid initial modal state in NMPC simulation")
+     rinfo["x_modal"] = initial_modal.tolist()
+     oa = np.asarray(obs, dtype=np.float64).reshape(-1)
++    if oa.size < 2*pp.nS+2 or not np.isfinite(oa).all():
++        raise FloatingPointError("Invalid initial sensor or cutter coordinates")
+     ap_fixed = None
++    if not pp.control_ap and a.safety_guard:
++        raise ValueError("Depth-retreat guard is only available for roughing")
+     if not pp.control_ap:
+-        ap_fixed = float(rinfo.get("ap_fixed_mm",
+-                         getattr(plant, "_episode_ap", 0.5 * (pp.ap_min + pp.ap_max))))
++        ap_fixed = float(rinfo["ap_fixed_mm"])
++        if not (0 < ap_fixed and pp.ap_min <= ap_fixed <= pp.ap_max):
++            raise ValueError("Invalid known finishing depth")
+ 
+     # C3: a dtheta-rad interval lasts dtheta/omega s and cannot be shorter than
+     # the plant sampling period -> omega <= dtheta/dt_env.
+@@ -942,7 +1029,7 @@ def run_episode(env, pp: PhasePlant, model, M, a, *, seed, reset_options, metada
+ 
+     sched = PhaseSchedule(pp, dtheta, a.sharp, a.n_quad)
+     xc, yc = pp.cutter_from_obs(oa)
+-    theta_now = float(rinfo.get("spindle_phase_rad", 0.0))
++    theta_now = float(rinfo["spindle_phase_rad"])
+     phase_origin = theta_now
+     sched.set_now(theta_now, xc, yc)
+ 
+@@ -1011,26 +1098,38 @@ def run_episode(env, pp: PhasePlant, model, M, a, *, seed, reset_options, metada
+     delay_wc_hist: list[float] = [float(wc0)]
+ 
+     while step < a.max_env_steps:
++        # Only the last Ne-1 measurements are needed by make_step.
++        # Discard duplicate do-mpc archives without resetting the NLP warm start.
++        mpc.data.init_storage()
++        if len(mhe.data._y) >= a.mhe_horizon:
++            recent = mhe.data._y[1:].copy()
++            mhe.data.init_storage()
++            mhe.data._y = recent
+         tA = time.perf_counter()
+         try:
+             u_candidate = np.asarray(mpc.make_step(x_hat), dtype=np.float64).reshape(-1)
+             finite_u = bool(np.all(np.isfinite(u_candidate)))
+-        except Exception:
++        except RuntimeError as exc:
++            warnings.warn(f"Solver exception: {exc}")
+             u_candidate, finite_u = u_prev.copy(), False
+         d["solve_time_s"].append(time.perf_counter() - tA)
+-        stats = getattr(mpc, "solver_stats", {}) or {}
++        stats = mpc.solver_stats if finite_u else {"return_status": "invalid_output_or_exception"}
+         solver_ok = bool(finite_u and stats.get("success", False))
+         d["mpc_finite_output"].append(finite_u)
+         d["mpc_solver_success"].append(solver_ok)
+         d["mpc_return_status"].append(str(stats.get("return_status", "unavailable")))
+-        ok = solver_ok
++        ok = solver_ok and _feasible(mpc)
+         d["feasible"].append(ok)
+         d["fallback_used"].append(not ok)
+ 
+         if ok:
+             u = u_candidate.copy()
+         else:
+-            # Feasibility-restoring backup: never apply a failed NLP iterate and
++            # Never warm-start the next iteration with a rejected solution.
++            mpc.x0, mpc.u0 = x_hat, u_prev.reshape(-1, 1)
++            mpc.set_initial_guess()
++            mpc.flags["initial_run"] = False
++            # Best-effort backup only. Never apply a failed NLP iterate and
+             # do not simply hold an aggressive cutting condition.  Hold spindle
+             # speed and retreat axial depth by one physically rate-limited move.
+             u = u_prev.copy()
+@@ -1039,8 +1138,8 @@ def run_episode(env, pp: PhasePlant, model, M, a, *, seed, reset_options, metada
+                 u[1] = max(max(pp.ap_min, float(a.minimum_cut_depth)),
+                            u_prev[1] - float(a.ap_rate) * dt_nom)
+ 
+-        # Measured one-interval safety guard.  It is the first-order envelope
+-        # |w(t+dt)| <= |w(t)| + dt*|wdot(t)|, evaluated with the candidate hold
++        # First-order heuristic only, with no acceleration bound.
++        # |w(t+dt)| approximately |w(t)| + dt*|wdot(t)|, evaluated with the candidate hold
+         # duration.  When model mismatch or a fast transient consumes the safety
+         # headroom, retreat depth before the simulator's hard displacement stop.
+         meas_now = pp.meas_from_obs(oa)
+@@ -1086,8 +1185,6 @@ def run_episode(env, pp: PhasePlant, model, M, a, *, seed, reset_options, metada
+ 
+         # Synchronize do-mpc's previous-input parameter with the command that is
+         # actually sent to the plant.
+-        mpc.u0 = u.reshape(-1, 1)
+-
+         low = np.asarray(plant._ctrl_low, dtype=np.float64)
+         high = np.asarray(plant._ctrl_high, dtype=np.float64)
+         an = np.clip(2.0 * (u[: low.size] - low) / (high - low) - 1.0, -1.0, 1.0)
+@@ -1099,17 +1196,24 @@ def run_episode(env, pp: PhasePlant, model, M, a, *, seed, reset_options, metada
+         theta_before = theta_now
+         done = False
+         measured_peak_this_interval = 0.0
+-        for _ in range(n_hold):
++        for hold_index in range(n_hold):
+             obs, rew, term, trunc, info = env.step(an)
++            applied = np.array([info["omega_rad_s"], info["ap_mm"]], dtype=float)
++            if not np.allclose(applied, u, rtol=1e-6, atol=1e-6):
++                raise RuntimeError(f"Command mismatch {u} vs {applied}")
+             oa = np.asarray(obs, dtype=np.float64).reshape(-1)
++            if not np.isfinite(oa).all():
++                raise FloatingPointError("Invalid MHE observation")
+             logs["actions"].append(an.tolist())
+             logs["physical_actions"].append([float(u[0]), float(u[1])])
+             logs["observations"].append(oa.tolist())
+-            ws = np.asarray(info.get("w_sensor", np.zeros(pp.nS)), dtype=np.float64).reshape(-1)
+-            wds = np.asarray(info.get("wdot_sensor", np.zeros(pp.nS)), dtype=np.float64).reshape(-1)
+-            if ws.size and np.all(np.isfinite(ws)):
+-                measured_peak_this_interval = max(
+-                    measured_peak_this_interval, float(np.max(np.abs(ws))))
++            ws = np.asarray(info["w_sensor"], dtype=float).reshape(-1)
++            wds = np.asarray(info["wdot_sensor"], dtype=float).reshape(-1)
++            peak = float(info["max_displacement_m"])
++            if (ws.size != pp.nS or wds.size != pp.nS or not np.isfinite(peak)
++                    or peak < 0 or not np.isfinite(ws).all() or not np.isfinite(wds).all()):
++                raise FloatingPointError("Invalid sensor or substep safety data")
++            measured_peak_this_interval = max(measured_peak_this_interval, peak)
+             logs["w_sensor"].append(ws.tolist())
+             logs["wdot_sensor"].append(wds.tolist())
+             logs["physical_signals"].append(np.concatenate([ws, wds]).tolist())
+@@ -1140,7 +1244,10 @@ def run_episode(env, pp: PhasePlant, model, M, a, *, seed, reset_options, metada
+ 
+         # ---- re-synchronise the schedule to the plant's OWN spindle phase ----
+         xc, yc = pp.cutter_from_obs(oa)
+-        theta_now = float(_sf(info.get("spindle_phase_rad"), theta_before + dtheta))
++        theta_now = float(info["spindle_phase_rad"])
++        if not np.isclose(theta_now - theta_before, applied[0]*(hold_index+1)*pp.env_dt,
++                          rtol=1e-6, atol=1e-9):
++            raise RuntimeError("Spindle phase and applied command disagree")
+         d["dtheta_realized"].append(float(theta_now - theta_before))
+         d["phase_grid_error_rad"].append(
+             float(theta_now - (phase_origin + (n_ctrl + 1) * dtheta)))
+@@ -1170,23 +1277,32 @@ def run_episode(env, pp: PhasePlant, model, M, a, *, seed, reset_options, metada
+         qh_hist = _delay_history_state(theta_now, pp, M, delay_theta_hist, delay_wc_hist)
+         d["delay_history_span_rad"].append(float(delay_theta_hist[-1] - delay_theta_hist[0]))
+ 
+-        y = np.concatenate([pp.meas_from_obs(oa), [u[0], u[1]]]).reshape(-1, 1)
++        u = applied
++        mpc.u0 = u.reshape(-1, 1)
++        y = np.concatenate([pp.meas_from_obs(oa), u]).reshape(-1, 1)
++        n_ctrl += 1
++        # do-mpc otherwise pads missing samples and propagates their fitted
++        # trajectory into the arrival cost of the first real window.
++        warm = len(mhe.data._y) + 1 < a.mhe_horizon
++        finite_x = False
++        stats = {"return_status": "collecting_measurements"}
+         tB = time.perf_counter()
+-        try:
+-            x_mhe = np.asarray(mhe.make_step(y), dtype=np.float64).reshape(-1, 1)
+-            finite_x = bool(np.all(np.isfinite(x_mhe)))
+-        except Exception:
+-            x_mhe, finite_x = None, False
+-        d["mhe_solve_time_s"].append(time.perf_counter() - tB)
+-        stats = getattr(mhe, "solver_stats", {}) or {}
++        if warm:
++            mhe.data.update(_y=y)
++        else:
++            try:
++                x_mhe = np.asarray(mhe.make_step(y), dtype=float).reshape(-1, 1)
++                finite_x = bool(np.isfinite(x_mhe).all())
++                stats = mhe.solver_stats
++            except RuntimeError as exc:
++                warnings.warn(f"MHE exception: {exc}")
++                stats = {"return_status": "solver_exception"}
++        d["mhe_solve_time_s"].append(0.0 if warm else time.perf_counter() - tB)
+         mhe_solver_ok = bool(finite_x and stats.get("success", False))
+         d["mhe_finite_output"].append(finite_x)
+         d["mhe_solver_success"].append(mhe_solver_ok)
+         d["mhe_return_status"].append(str(stats.get("return_status", "unavailable")))
+-        n_ctrl += 1
+-        warm = n_ctrl <= int(a.mhe_horizon) + 1
+-        # As with MPC, a finite failed iterate must not be accepted as an estimate.
+-        eok = mhe_solver_ok
++        eok = mhe_solver_ok and _feasible(mhe)
+         if eok and not warm:
+             x_hat = x_mhe
+         else:
+@@ -1194,6 +1310,12 @@ def run_episode(env, pp: PhasePlant, model, M, a, *, seed, reset_options, metada
+             # modes.  The delay line is supplied separately from phase history.
+             x_hat = np.concatenate([zm_direct[:K], zm_direct[K:],
+                                     qh_hist, [0.0]]).reshape(-1, 1)
++            if not warm:
++                # Rebuild a complete measurement window after estimator failure.
++                mhe.data.init_storage()
++                mhe.x0, mhe.u0 = x_hat, u.reshape(-1, 1)
++                mhe.set_initial_guess()
++                mhe.flags["initial_run"] = False
+         # A solved MHE includes a dynamically constrained estimate of the
+         # transport history. Overwriting it with two-sensor pseudoinverse data
+         # discards information from its time-window and can corrupt regeneration.
+@@ -1407,7 +1529,8 @@ def verify_delay(pp: PhasePlant, Ms=(16, 20, 24, 32, 40)) -> None:
+ 
+ def _plant_modal_force(pp: PhasePlant, theta: float, xc: float, omega: float, ap: float,
+                        eta_full: np.ndarray, eta_del_full: np.ndarray):
+-    from custom_rl.plants import f_nonlinear2_face_milling as f2
++    from copy import copy
++    f2 = copy(pp.plant.force_module)
+     p = 2.0 * np.pi / pp.N
+     tau = p / omega
+     t0 = 10.0
+@@ -1465,6 +1588,8 @@ def verify_force(pp: PhasePlant, env, n=400, seed=0) -> None:
+             refs.append(float(np.linalg.norm(q_ref)))
+             nloss += int(lost)
+         den = float(np.sqrt(np.mean(np.asarray(refs) ** 2))) + 1e-300
++        if not np.isfinite(den) or np.linalg.norm(e_ex)/np.sqrt(n)/den > 1e-9:
++            raise AssertionError("Exact axial force mismatch")
+         print(f"{frac:>11.0%} | {np.sqrt(np.mean(np.asarray(e_ex)**2))/den:>15.2e} | "
+               f"{np.sqrt(np.mean(np.asarray(e_sm)**2))/den:>13.2e} | {nloss:>6d}/{n}")
+     print("  (NRMSE of the modal acceleration over the retained modes; the first")
+@@ -1492,6 +1617,24 @@ def verify_prediction(pp: PhasePlant, env, M: int, a: argparse.Namespace,
+     print("\n=== Open-loop multi-step prediction vs the environment ===")
+     xi, _ = cheb_lobatto_D(M)
+     model, _ = build_model(pp, M, a.chip_eps, a.n_quad)
++    # Compare mixed-mode symbolic acceleration with the full plant restricted
++    # to the retained subspace, including a non-nominal realized phase span.
++    rng = np.random.default_rng(seed)
++    tv = model.tvp(0)
++    tv["phase_delta"] = 0.23
++    for _ in range(32):
++        q = rng.normal(0, 0.2*pp.w_limit, pp.K)
++        v = rng.normal(0, 0.1, pp.K)
++        full = np.zeros(pp.K_full)
++        full[pp.sel] = q
++        om = rng.uniform(pp.omega_min, pp.omega_max)
++        ref = (-2*pp.zeta*pp.wn*v - pp.wn**2*q
++               - restoring(pp.plant.membrane_H, full)[pp.sel]/pp.Mm)
++        rhs = model._rhs_fun(np.r_[q, v, np.zeros(M+1)], [om, pp.ap_max],
++                             [], tv, [], np.zeros(pp.K+1))
++        np.testing.assert_allclose(np.asarray(rhs).ravel()[pp.K:2*pp.K]*om/1.23,
++                                   ref, rtol=1e-10, atol=1e-10)
++    print("  Coupled structural acceleration and phase scaling passed")
+     sim = do_mpc.simulator.Simulator(model)
+     sim.settings.t_step = dtheta
+     sim.settings.integration_tool = "idas"
+@@ -1500,6 +1643,7 @@ def verify_prediction(pp: PhasePlant, env, M: int, a: argparse.Namespace,
+ 
+     def tvp_fun(t_now):
+         phi, g, s = sched.at(0)
++        tmpl["phase_delta"] = sched.dtheta/dtheta - 1
+         tmpl["phi"] = phi.reshape(-1, 1)
+         tmpl["gvec"] = g.reshape(-1, 1)
+         tmpl["svec"] = s.reshape(-1, 1)
+@@ -1512,7 +1656,8 @@ def verify_prediction(pp: PhasePlant, env, M: int, a: argparse.Namespace,
+     low = np.asarray(plant._ctrl_low, dtype=np.float64)
+     high = np.asarray(plant._ctrl_high, dtype=np.float64)
+     om_c = float(np.clip(0.35 * (pp.omega_min + pp.omega_max), pp.omega_min, pp.omega_max))
+-    ap_c = float(np.clip(0.05 * pp.ap_max, pp.ap_min, pp.ap_max))
++    ap_c = (float(np.clip(0.05 * pp.ap_max, pp.ap_min, pp.ap_max))
++            if pp.control_ap else float(rinfo["ap_fixed_mm"]))
+     u_c = np.array([om_c, ap_c])
+     an = np.clip(2.0 * (u_c[: low.size] - low) / (high - low) - 1.0, -1.0, 1.0)
+ 
+@@ -1529,12 +1674,15 @@ def verify_prediction(pp: PhasePlant, env, M: int, a: argparse.Namespace,
+         wcf_hist.append(float(phif @ xm[0::2]))
+         w_hist.append(np.asarray(info["w_sensor"], dtype=np.float64).reshape(-1).copy())
+ 
++    warm = min(warm, int(np.ceil(1.5*pp.p/(om_c*pp.env_dt)))+1)
+     for _ in range(warm):
+         obs, _, term, trunc, info = env.step(an)
+         record(info)
+         if term or trunc:
+             break
+ 
++    if term or trunc or th_hist[-1] - th_hist[0] < pp.p:
++        raise RuntimeError("Prediction check requires a live plant with one tooth of history")
+     th0 = th_hist[-1]
+     xm0 = xm_hist[-1]
+     tha = np.asarray(th_hist)
+@@ -1559,9 +1707,7 @@ def verify_prediction(pp: PhasePlant, env, M: int, a: argparse.Namespace,
+ 
+     w_scale = max(float(np.max(np.abs(np.asarray(w_hist[-500:])))), 1e-12)
+     for k in range(1, n_pred + 1):
+-        sim.make_step(u_c.reshape(-1, 1))
+-        xk = np.asarray(sim.x0.cat, dtype=np.float64).reshape(-1)
+-        sched.set_now(th0 + k * dtheta, sched.xc + dtheta * sched.dxc, plant.y_cutter)
++
+         n_hold = max(1, int(round((dtheta / om_c) / pp.env_dt)))
+         done = False
+         for _ in range(n_hold):
+@@ -1570,6 +1716,10 @@ def verify_prediction(pp: PhasePlant, env, M: int, a: argparse.Namespace,
+             if term or trunc:
+                 done = True
+                 break
++        sched.dtheta = th_hist[-1] - sched.theta
++        sim.make_step(u_c.reshape(-1, 1))
++        xk = np.asarray(sim.x0.cat, dtype=np.float64).reshape(-1)
++        sched.set_now(th_hist[-1], xc_hist[-1], plant.y_cutter)
+         w_true = w_hist[-1]
+         w_pred = pp.Phi @ xk[: pp.K]
+         rel = float(np.linalg.norm(w_pred - w_true) / w_scale)
+@@ -1702,7 +1852,7 @@ def main() -> int:
+                    help="Run budget; default AUTO covers full L1 travel at omega_min "
+                         "plus 10 percent. Set 20000 to reproduce the original short run.")
+     P.add_argument("--reward", default="dense",
+-                   choices=["dense", "productive", "quadratic", "sparse"])
++                   choices=["dense", "productive"])
+     P.add_argument("--dynamics-uncertainty-std", type=float, default=0.0)
+     P.add_argument("--randomize-y0", action=argparse.BooleanOptionalAction, default=True)
+     P.add_argument("--reset-seed-offset", type=int, default=None,
+@@ -1718,9 +1868,11 @@ def main() -> int:
+                    help="Collocation order M for the delay line.  Default AUTO: the "
+                         "smallest order meeting --delay-tol over the actual retained "
+                         "modes and speed range.  Every node is an NLP state.")
++    P.add_argument("--radau-delay-tol", type=float, default=0.01,
++                   help="Absolute complex transfer error budget on nominal phase grid.")
+     P.add_argument("--delay-tol", type=float, default=1.0e-6,
+                    help="Target delay-channel error used by AUTO --n-delay.")
+-    P.add_argument("--dtheta-frac", type=float, default=0.25,
++    P.add_argument("--dtheta-frac", type=float, default=0.05,
+                    help="Control interval as a fraction of one tooth pitch p.")
+     P.add_argument("--sharp", type=float, default=0.0,
+                    help="Engagement-window sigmoid sharpness.  Default 0 (exact "
+@@ -1731,7 +1883,7 @@ def main() -> int:
+                         "periodic engagement coefficients (note APPROX 3).")
+     P.add_argument("--chip-eps", type=float, default=2.0e-3,
+                    help="Chip-loss smoothing eps [mm] in max(h,0) ~ (h+sqrt(h^2+eps^2))/2.")
+-    P.add_argument("--coll-deg", type=int, default=2,
++    P.add_argument("--coll-deg", type=int, default=3,
+                    help="Radau collocation degree per finite element.")
+     P.add_argument("--coll-ni", type=int, default=1,
+                    help="Finite elements per control interval.")
+@@ -1749,20 +1901,19 @@ def main() -> int:
+                    help="Axial-depth (Z axis) feed-rate limit [mm/s].")
+     # horizons
+     P.add_argument("--mpc-horizon", type=int, default=8,
+-                   help="Prediction horizon in phase intervals; 8 at dtheta=p/4 spans two tooth periods.")
++                   help="Prediction horizon in phase intervals; 8 at dtheta=p/20 spans 0.4 tooth periods.")
+     P.add_argument("--mhe-horizon", type=int, default=8)
+     # Two running-cost weights and one terminal vibration weight.
+     P.add_argument("--vibration-weight", type=float, default=1.0,
+                    help="Multiplier of the environment-reward physical vibration cost.")
+-    P.add_argument("--prod-weight", type=float, default=8.0,
+-                   help="Weight of physical normalized MRR gated by measured-scale vibration. "
+-                        "Trial starting value, not a fitted optimum.")
++    P.add_argument("--prod-weight", type=float, default=1.0,
++                   help="Multiplier on the resolved Gym productivity credit (1 for parity).")
+     P.add_argument("--terminal-weight", type=float, default=1.0,
+                    help="Terminal cost multiplier on the same physical vibration metric.")
+     P.add_argument("--limit-cutter-w", action=argparse.BooleanOptionalAction, default=True,
+                    help="Include predicted cutter-point hard displacement constraint")
+     P.add_argument("--hard-w-margin", type=float, default=0.80,
+-                   help="Nominal, HARD sensor and cutter displacement limit / physical plant limit.")
++                   help="Inner margin / physical limit. Bounded slack up to the physical limit.")
+     P.add_argument("--safety-guard", action=argparse.BooleanOptionalAction, default=False,
+                    help="Enable the measured one-interval displacement-growth safety guard.")
+     P.add_argument("--safety-guard-margin", type=float, default=0.75,
+@@ -1838,8 +1989,8 @@ def main() -> int:
+             P.error(f"MHE covariance scale --{covariance_scale.replace('_', '-')} must be positive finite")
+     if not np.isfinite(a.dtheta_frac) or a.dtheta_frac <= 0:
+         P.error("--dtheta-frac must be finite and positive")
+-    if scenario_plan is not None and not a.omega_sampling_cap:
+-        P.error("Paired MPC evaluation requires --omega-sampling-cap; disabling it breaks phase-grid realizability")
++    if not a.omega_sampling_cap:
++        P.error("V4 requires --omega-sampling-cap; disabling it breaks phase-grid realizability")
+ 
+     if a.mpc_omega_floor_rpm is not None and (
+             not np.isfinite(a.mpc_omega_floor_rpm) or a.mpc_omega_floor_rpm <= 0):
+@@ -1866,6 +2017,22 @@ def main() -> int:
+     if a.vibration_weight < 0.0 or a.prod_weight < 0.0 or a.terminal_weight < 0.0:
+         P.error("Objective weights must be nonnegative.")
+ 
++    for key in ("n_modes", "n_quad", "coll_deg", "coll_ni", "mpc_horizon", "mhe_horizon",
++                "delay_tol", "radau_delay_tol", "chip_eps", "arr_eta", "arr_v", "arr_qh", "arr_dF", "proc_v",
++                "proc_dF", "meas_w", "meas_wd", "max_wall_time_s", "max_iter"):
++        if not np.isfinite(getattr(a, key)) or getattr(a, key) <= 0:
++            P.error(f"{key} must be positive and finite")
++    if a.coll_deg > 9:
++        P.error("CasADi Radau degree must be between 1 and 9")
++    if a.sharp != 0:
++        P.error("Tooth quadrature requires exact geometric engagement (--sharp 0)")
++    if a.mhe_horizon > 256:
++        P.error("MHE window exceeds retained phase history")
++    if a.n_delay is not None and a.n_delay < 2:
++        P.error("Require at least two delay nodes")
++    if not np.isfinite([a.prod_weight, a.vibration_weight, a.terminal_weight,
++                        a.omega_rate, a.ap_rate]).all() or min(a.omega_rate, a.ap_rate) < 0:
++        P.error("Invalid objective or rate settings")
+     register_envs()
+     out = Path(a.out_dir).resolve()
+     out.mkdir(parents=True, exist_ok=True)
+@@ -1890,7 +2057,7 @@ def main() -> int:
+     if dt_auto is None:
+         dt_auto = min(1.0e-4, dtheta / (pr.omega_max * max(1, int(a.min_n_hold))
+                                         * max(1, int(a.n_substeps))))
+-        dt_auto = float(f"{dt_auto:.1e}")
++        dt_auto = float(dt_auto)
+     budget_auto = a.max_env_steps is None
+     if budget_auto:
+         # Account for dt/n_substeps overrides already resolved by the probe.
+@@ -1908,26 +2075,34 @@ def main() -> int:
+     pp._veps = float(a.chip_eps)
+ 
+     M = int(a.n_delay) if a.n_delay else auto_delay_order(pp, float(a.delay_tol))
++    delay_err = delay_channel_error(pp, M)
++    if not np.isfinite(delay_err) or delay_err > a.delay_tol:
++        raise ValueError(f"M={M} delay error {delay_err:g} exceeds {a.delay_tol:g}")
+ 
+     dtheta = a.dtheta_frac * pp.p
+     omega_cap = dtheta / pp.env_dt if a.omega_sampling_cap else float("inf")
+     omega_hi = min(pp.omega_max, omega_cap)
+ 
++    discrete_err = radau_delay_error(pp, M, a.dtheta_frac, a.coll_deg, a.coll_ni)
++    print(f"Nominal Chebyshev + Radau delay error: {discrete_err:.3g}")
++    if not np.isfinite(discrete_err) or discrete_err > a.radau_delay_tol:
++        raise ValueError("Nominal delay error exceeds --radau-delay-tol. "
++                         "Increase collocation degree or reduce phase step.")
++
+     # MHE observes the system only once per control interval, not once per RK4
+     # substep. Check its actual information sampling rate at the slowest spindle.
+     f_fast = float(np.max(pp.wn) / (2.0*np.pi))
+     f_sample_slowest = float(pp.omega_min / dtheta)
+     samples_per_cycle = f_sample_slowest / max(f_fast, 1e-30)
++    if pp.env_dt > dtheta / pp.omega_max and not a.allow_restricted_mpc_speed:
++        raise ValueError(f"Need dt*n_substeps <= {dtheta/pp.omega_max:.6g} s to cover full RPM range.")
+     if samples_per_cycle < 4.0:
+         print(f"WARNING: MHE samples/cycle={samples_per_cycle:.3f} < 4 at minimum speed")
+-        if scenario_plan is not None and not a.allow_undersampled_mhe:
++        if not a.allow_undersampled_mhe:
+             raise ValueError("MHE undersampling in paired research experiment: "
+                              "a smaller dtheta-frac AND common finer environment step are required. "
+                              "Use --allow-undersampled-mhe only for labelled exploratory runs.")
+-    if scenario_plan is not None and omega_hi < pp.omega_max * (1.0 - 1e-9) and not a.allow_restricted_mpc_speed:
+-        raise ValueError("MPC effective speed range is narrower than PPO plant's action range. "
+-                         "Use a common finer environment step and retrain PPO; "
+-                         "--allow-restricted-mpc-speed is EXPLORATORY ONLY.")
++
+ 
+     print(f"Phase-domain pseudospectral NMPC + MHE")
+     print(f"  run budget: {a.max_env_steps} env steps"
+@@ -1935,7 +2110,7 @@ def main() -> int:
+           "plant threshold/pass termination remains active")
+     print(f"  modes K={pp.K}/{pp.K_full} (f={np.round(pp.wn/2/np.pi,1).tolist()} Hz), "
+           f"delay order M={M}{'' if a.n_delay else ' (AUTO)'} "
+-          f"[delay-channel error {delay_channel_error(pp, M):.1e}]  ->  n_z={2*pp.K+M+1}")
++          f"[delay-channel error {delay_err:.1e}]  ->  n_z={2*pp.K+M+1}")
+     if a.dt is None:
+         print(f"  dt AUTO = {dt_auto:g} s (>= {a.min_n_hold} env steps per control "
+               f"interval at omega_max)")
+@@ -1962,11 +2137,11 @@ def main() -> int:
+               f"ap <= {_mpc_depth_ceiling(pp,a):.2f} mm (PLANT UNCHANGED)")
+     print(f"  spindle {omega_to_rpm(pp.omega_min):.0f}-{omega_to_rpm(pp.omega_max):.0f} rpm, "
+           f"ap {pp.ap_min:g}-{pp.ap_max:g} mm, |w|<={pp.w_limit:g} m (hard/termination)")
+-    print(f"  nominal HARD vibration envelope: {a.hard_w_margin:g} * "
++    print(f"  nominal soft vibration margin: {a.hard_w_margin:g} * "
+           f"w_limit = {a.hard_w_margin * pp.w_limit:g} m "
+           "(sampled predicted states; no robust/intersample guarantee)")
+     print(f"  economic objective: vibration={a.vibration_weight:g}, "
+-          f"MRR={a.prod_weight:g}, terminal vibration={a.terminal_weight:g}; "
++          f"Gym credit multiplier={a.prod_weight:g}, terminal vibration={a.terminal_weight:g}; "
+           f"MHE history={a.mhe_history_policy}")
+     if np.isfinite(omega_cap):
+         print(f"  phase-synchronous sampling limit (C3): omega <= dtheta/dt_env = "
+@@ -2016,6 +2191,8 @@ def main() -> int:
+           "(actual wall time depends on solved NLPs). Do not enlarge dtheta "
+           "without a separate modal-resolution test.")
+ 
++    if a.prod_weight != 1.0:
++        warnings.warn("--prod-weight now multiplies Gym credit. Use 1 for matched weighting.")
+     if a.preflight_only:
+         env.close()
+         print("NMPC/MHE paired preflight PASS; no NLP or trajectory was run")
+@@ -2054,11 +2231,12 @@ def main() -> int:
+                    "n_modes": pp.K, "n_delay": M, "mpc_horizon": a.mpc_horizon,
+                    "mhe_horizon": a.mhe_horizon, "dtheta_rad": a.dtheta_frac * pp.p,
+                    "w_limit": pp.w_limit,
+-                   "w_hard_limit": a.hard_w_margin * pp.w_limit,
++                   "w_hard_limit": pp.w_limit,
++                   "w_soft_limit": a.hard_w_margin * pp.w_limit,
+                    "vibration_weight": a.vibration_weight,
+                    "prod_weight": a.prod_weight,
+                    "terminal_weight": a.terminal_weight,
+-                   "economic_objective": "two-term RL-inspired (physical vibration minus gated nominal MRR), phase Jacobian omega_ref/omega, terminal vibration",
++                   "economic_objective": "Gym running cost and gated pass credit, terminal vibration",
+                    "objective_scales": {
+                        "w_scale_m": pp.reward_w_scale,
+                        "wdot_scale_m_s": pp.reward_v_scale,

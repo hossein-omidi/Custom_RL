@@ -1,0 +1,395 @@
+diff --git a/custom_rl/plants/f_nonlinear2_face_milling.py b/custom_rl/plants/f_nonlinear2_face_milling.py
+index 6e4d050..ea1cf78 100644
+--- a/custom_rl/plants/f_nonlinear2_face_milling.py
++++ b/custom_rl/plants/f_nonlinear2_face_milling.py
+@@ -647,6 +647,7 @@ class FaceMilling:
+         t_delay_s: Optional[float] = None,
+         tau_s: Optional[float] = None,
+         delay_available: bool = True,
++        phase_geometry=None,  # (phase, current xy, delayed xy, interior phase)
+     ):
+         """
+         Compute global face-milling force and diagnostic quantities.
+@@ -692,8 +693,15 @@ class FaceMilling:
+         tau = self.tooth_period(omega_rad_s) if tau_s is None else max(float(tau_s), 0.0)
+         theta_s, theta_e = self.entry_exit_angles(ae_mm)
+ 
+-        xc, yc = self.cutter_point(t, omega_rad_s)
+-        if delay_available and self.USE_DELAYED_CUTTER_POSITION_FOR_REGEN:
++        if phase_geometry is not None:
++            phase, (xc, yc), (xc_delay, yc_delay), interior = phase_geometry
++        else:
++            phase = self.spindle_phase(t, omega_rad_s)
++            xc, yc = self.cutter_point(t, omega_rad_s)
++        if phase_geometry is not None:
++            if not delay_available:
++                xc_delay, yc_delay = xc, yc
++        elif delay_available and self.USE_DELAYED_CUTTER_POSITION_FOR_REGEN:
+             t_delay = max(t - tau, 0.0) if t_delay_s is None else max(float(t_delay_s), 0.0)
+             xc_delay, yc_delay = self.cutter_point(t_delay, omega_rad_s)
+         else:
+@@ -719,7 +727,7 @@ class FaceMilling:
+         rel_vel_now = self.relative_velocity_mm_s(x_modal, xc, yc, phi_components=phi_now)
+ 
+         phi_pitch = 2.0 * np.pi / float(self.N)
+-        theta_base = self.spindle_phase(t, omega_rad_s) + float(self.theta0)
++        theta_base = phase + float(self.theta0)
+         theta_values = np.zeros(int(self.N), dtype=np.float64)
+         engagement = np.zeros(int(self.N), dtype=bool)
+         chip_raw = np.zeros(int(self.N), dtype=np.float64)
+@@ -739,7 +747,10 @@ class FaceMilling:
+             theta = (theta_base + i * phi_pitch) % (2.0 * np.pi)
+             theta_values[i] = theta
+ 
+-            is_engaged = self._engaged(theta, theta_s, theta_e)
++            # A split RK segment uses the one-sided engagement at both ends.
++            gate_angle = theta if phase_geometry is None else (
++                interior + self.theta0 + i * phi_pitch) % (2 * np.pi)
++            is_engaged = self._engaged(gate_angle, theta_s, theta_e)
+             if point:
+                 # Radial direction follows the negative radial force column.
+                 dx, dy = self.D_mm / 2000 * np.array([np.sin(theta), np.cos(theta)])
+@@ -917,6 +928,10 @@ class FaceMilling:
+ 
+     def f_nonlinear2(self, t, x, u):
+         Fk, _ = self.force_at(t, x, u)
++        return self.modal_rhs(x, Fk)
++
++    def modal_rhs(self, x, Fk):
++        """Physical derivative. Fk is already divided by modal mass."""
+         eta = x[0::2]
+         etad = x[1::2]
+ 
+diff --git a/custom_rl/plants/phase_simulator.py b/custom_rl/plants/phase_simulator.py
+new file mode 100644
+index 0000000..6e4029e
+--- /dev/null
++++ b/custom_rl/plants/phase_simulator.py
+@@ -0,0 +1,173 @@
++"""Fixed angular grid for the axial, centre-contact PlatePlant. No Gym stepping."""
++from collections import deque
++from dataclasses import dataclass
++
++import numpy as np
++
++
++@dataclass(frozen=True)
++class Sample:
++    theta: float
++    seconds: float
++    xy_m: tuple
++    y: np.ndarray  # four displacements [m], then four physical velocities [m/s]
++    applied: tuple | None  # preceding (rad/s, mm)
++    peak_m: float  # simulation diagnostic only, accepted nodes
++    reason: str | None
++
++
++class PhaseSimulator:
++    """Own a dedicated PlatePlant. Use reset before the first advance.
++
++    The angular mesh repeats every pitch, split at known engagement edges.
++    Each history record covers one accepted segment, including its speed.
++    No physical clock drives propagation or random sampling.
++    """
++
++    def __init__(self, plant, *, steps=400, events=40, noise=(0., 0.)):
++        self.plant = b = plant
++        self.force = f = b.force_module
++        if (b.control_ae or b.contact_model != 'centre' or b.use_process_damping
++                or b.force_projection_mode != 'z' or not f.USE_DELAYED_CUTTER_POSITION_FOR_REGEN):
++            raise ValueError("Requires fixed radial width and axial moving-centre contact")
++        points = np.asarray(b.sensor_points)
++        if (points.shape != (4, 2) or len(set(b.sensor_points)) != 4
++                or not np.all((points >= 0) & (points <= [b.L1, b.L2]))
++                or not np.isfinite(b.Phi).all()):
++            raise ValueError("Provide four distinct on-plate sensor locations in metres")
++        if (not all(type(n) is int and n > 0 for n in (steps, events))
++                or steps % events or steps < 2):
++            raise ValueError("steps >= 2 must be divisible by events")
++        self.noise = np.asarray(noise, float)
++        if self.noise.shape != (2,) or not np.all(np.isfinite(self.noise) & (self.noise >= 0)):
++            raise ValueError("Expected nonnegative displacement and velocity standard deviations")
++        self.pitch = p = 2*np.pi/b.N
++        # Reject meshes outside the nominal undamped RK4 stability interval.
++        # Passing this necessary screen does not certify nonlinear accuracy.
++        if p/steps*np.max(f.omega_vec)/b.omega_min >= np.sqrt(8):
++            raise ValueError("Refine angular grid for highest structural frequency")
++        self.events = events
++        self.feed = b.feed_per_tooth_mm / (1000*p)
++        if not self.feed > 0:
++            raise ValueError("Positive feed required")
++        self.end = b._pass_feed_end_m / self.feed
++        # Avoid very short duplicate segments when an edge lies on the grid.
++        grid = np.linspace(0., p, steps+1)
++        edges = (np.asarray(f.entry_exit_angles(b.ae_default))-f.theta0) % p
++        extra = [e for e in edges if np.min(abs(grid-e)) > 1e-12*p]
++        self.mesh = np.unique(np.r_[grid, extra])
++        self.stops = np.searchsorted(self.mesh, grid[::steps//events])
++        self.history = deque(maxlen=len(self.mesh)-1)
++        self.reason = 'reset_required'
++
++    def xy(self, theta):
++        b = self.plant
++        return (float(np.clip(b.L1-b.x0_cutter-self.feed*theta, 0, b.L1)), b.y_cutter)
++
++    def reset(self, seed=0, *, x0=None, y_cutter=None):
++        self.reason = 'reset_required'
++        if y_cutter is not None and not 0 <= y_cutter <= self.plant.L2:
++            raise ValueError("Cutter line outside plate")
++        init, drive, sensor = np.random.SeedSequence(seed).spawn(3)
++        self.drive = np.random.default_rng(drive)
++        self.sensor = np.random.default_rng(sensor)
++        opts = {} if y_cutter is None else {'y_cutter': y_cutter}
++        x, info = self.plant.reset(np.random.default_rng(init), opts)
++        self.fixed = info.get('ap_fixed_mm')
++        self.x = x if x0 is None else np.array(x0, dtype=float, copy=True)
++        if self.x.shape != x.shape or not np.isfinite(self.x).all():
++            raise ValueError("Invalid interleaved modal initial state")
++        self.x.flags.writeable = False
++        self.history.clear()
++        self.theta = self.seconds = 0.
++        self.index = 0
++        self.reason = None
++        return self._sample(None, self._peak())
++
++    def _peak(self):
++        w = self.plant.Phi @ self.x[::2]
++        if not np.isfinite(w).all():
++            raise FloatingPointError("Invalid sensor displacement")
++        peak = float(np.max(abs(w)))
++        if peak >= self.plant.w_limit:
++            self.reason = 'displacement_limit'
++        return peak
++
++    def _sample(self, applied, peak):
++        y = np.concatenate(self.plant.modal_to_physical(self.x))
++        if self.noise.any():
++            y += np.repeat(self.noise, 4)*self.sensor.standard_normal(8)
++        if not np.isfinite(y).all():
++            raise FloatingPointError("Invalid measurement")
++        return Sample(self.theta, self.seconds, self.xy(self.theta), y, applied, peak, self.reason)
++
++    def _segment(self, end, omega, ap, disturbance):
++        a, x, t = self.theta, self.x, self.seconds
++        h = end-a
++        if h <= 0:
++            raise ArithmeticError("Non-increasing phase")
++        old = len(self.history) == self.history.maxlen
++        if old:
++            start, left, right, speed, stamp, width = self.history[0]
++            if abs(a-start-self.pitch) > 1e-9 or h > width+1e-9:
++                raise ArithmeticError("Misaligned regenerative history")
++
++        def rhs(c, state):
++            theta = a+c*h
++            now = t+c*h/omega
++            if old:
++                # Hermite displacement inside the previous tooth's segment.
++                # Use its own speed at BOTH ends, including command jumps.
++                s = min(1., c*h/width)
++                delayed = left.copy()
++                delayed[::2] = (left[::2] + s*s*(3-2*s)*(right[::2]-left[::2])
++                                + width/speed*s*(1-s)*((1-s)*left[1::2]-s*right[1::2]))
++                tau = now-(stamp+s*width/speed)
++            else:
++                delayed, tau = state, 0.
++            geometry = (theta, self.xy(theta), self.xy(theta-self.pitch), a+h/2)
++            _, load, _ = self.force.compute_face_milling_force(
++                now, state, delayed, omega, ap, self.plant.ae_default,
++                tau_s=tau, delay_available=old, phase_geometry=geometry)
++            dx = self.force.modal_rhs(state, load)
++            dx[1::2] += disturbance
++            return dx/omega
++
++        k1 = rhs(0., x)
++        k2 = rhs(.5, x+h*k1/2)
++        k3 = rhs(.5, x+h*k2/2)
++        k4 = rhs(1., x+h*k3)
++        new = x+h/6*(k1+2*k2+2*k3+k4)
++        if not np.isfinite(new).all():
++            raise FloatingPointError("Nonfinite phase state")
++        self.history.append((a, x, new, omega, t, h))
++        new.flags.writeable = False
++        self.x, self.theta, self.seconds = new, float(end), t+h/omega
++
++    def advance(self, omega, ap=None):
++        """One encoder interval. A terminal record may cover only part of it."""
++        if self.reason:
++            raise RuntimeError(self.reason)
++        b = self.plant
++        if b.control_ap != (ap is not None):
++            raise ValueError("Supply depth only for roughing")
++        omega, ap = float(omega), float(ap if b.control_ap else self.fixed)
++        if not (b.omega_min <= omega <= b.omega_max and b.ap_min <= ap <= b.ap_max):
++            raise ValueError("Command outside physical limits")
++        tooth, j = divmod(self.index, self.events)
++        # Optional modal acceleration in m/s^2, iid per angular event.
++        d = b.dynamics_uncertainty_std*self.drive.standard_normal(b.K)
++        peak = self._peak()
++        self.reason = 'incomplete_advance'  # require reset after numerical failure
++        for node in self.mesh[self.stops[j]+1:self.stops[j+1]+1]:
++            self._segment(min(self.end, tooth*self.pitch+node), omega, ap, d)
++            peak = max(peak, self._peak())
++            if self.reason == 'displacement_limit':
++                break
++            if self.theta >= self.end:
++                self.reason = 'pass_complete'
++                break
++        else:
++            self.reason = None
++            self.index += 1
++        return self._sample((omega, ap), peak)
+diff --git a/tests/test_phase_simulator.py b/tests/test_phase_simulator.py
+new file mode 100644
+index 0000000..6a78ef1
+--- /dev/null
++++ b/tests/test_phase_simulator.py
+@@ -0,0 +1,148 @@
++"""Run from repository root: python -m unittest discover -s tests -p test_phase_simulator.py"""
++import unittest
++import numpy as np
++
++from custom_rl.plants.plate import PlatePlant
++from custom_rl.plants.phase_simulator import PhaseSimulator
++from custom_rl.integration.rk4 import integrate
++
++# Illustrative positions, not an experimentally identified layout.
++POINTS = ((.83, .2), (.83, .83), (.42, .2), (.42, .83))
++
++
++def plate(**kw):
++    return PlatePlant(sensor_points=POINTS, randomize_y0=False, **kw)
++
++
++def commands(b):
++    return [(w, a) for w, a in [(b.omega_min, .05), (b.omega_max, .1),
++                                 (110., .08), (75., .06)] for _ in range(20)]
++
++
++def trace(n):
++    b = plate()
++    s = PhaseSimulator(b, steps=n)
++    s.reset(4)
++    out = []
++    t = 0.
++    for i, (w, a) in enumerate(commands(b), 1):
++        y = s.advance(w, a)
++        t += s.pitch / (40*w)
++        assert y.reason is None
++        np.testing.assert_allclose([y.theta, y.seconds], [i*s.pitch/40, t], atol=1e-13)
++        out.append(y.y)
++    assert len(s.history) == s.history.maxlen
++    return np.array(out)
++
++
++def time_reference():
++    b = plate()
++    x, _ = b.reset(np.random.default_rng(4))
++    t, out = 0., []
++    for w, a in commands(b):
++        u = 2*(np.array([w, a])-b._ctrl_low)/(b._ctrl_high-b._ctrl_low)-1
++        dt = (2*np.pi/b.N)/(40*w)
++        b.begin_step(t, u)
++        x = integrate(b.dynamics, t, x, u, dt/40, n_steps=40,
++                      history_module=b.history_module)
++        t += dt
++        b.end_step(t, u)
++        out.append(np.concatenate(b.modal_to_physical(x)))
++    return np.array(out)
++
++
++class PhaseTest(unittest.TestCase):
++    def test_grid_and_reference(self):
++        coarse, base, fine = map(trace, (200, 400, 800))
++        ref = time_reference()
++        for sl in (slice(4), slice(4, 8)):
++            def error(a, b):
++                return np.linalg.norm((a-b)[:, sl])/np.linalg.norm(b[:, sl])
++            print('relative L2: 200/800, 400/800, 400/time',
++                  error(coarse, fine), error(base, fine), error(base, ref))
++            self.assertLess(error(base, fine), error(coarse, fine))
++            self.assertLess(error(base, fine), .001)
++            self.assertLess(error(base, ref), .02)
++
++    def test_finishing_noise_and_channels(self):
++        def run(noise):
++            s = PhaseSimulator(plate(control_ap=False, ap_fixed=.1,
++                                     dynamics_uncertainty_std=.01), noise=noise)
++            s.reset(6)
++            with self.assertRaises(ValueError):
++                s.advance(100, .2)
++            y = s.advance(100)
++            self.assertEqual(y.applied, (100, .1))
++            self.assertEqual(y.y.shape, (8,))
++            if not any(noise):
++                np.testing.assert_allclose(y.y[4:], s.plant.Phi @ s.x[1::2])
++            return s.x, y.y
++        x, y = run((0., 0.))
++        xx, yy = run((1e-7, 1e-5))
++        np.testing.assert_array_equal(x, xx)
++        self.assertFalse(np.array_equal(y, yy))
++
++    def test_force(self):
++        s = PhaseSimulator(plate())
++        s.reset()
++        f = s.force
++        angle = np.mean(f.entry_exit_angles(s.plant.ae_default))
++        xy = s.xy(angle+s.pitch)
++        prev = s.xy(angle)
++        phi = f.mode_vector(*xy)
++        for delta in (1e-5, -1e-3):
++            x = np.zeros_like(s.x)
++            x[::2] = delta*phi/(phi@phi)
++            for depth in (.1, .2):
++                force, load, _ = f.compute_face_milling_force(
++                    0., x, 0*x, 100., depth, s.plant.ae_default,
++                    phase_geometry=(angle, xy, prev, angle))
++                h = f.cf*np.sin(angle)+1000*np.sin(f.gamma_L)*delta
++                expected = depth*(f.Ka*h+f.Kae) if h > 0 else 0.
++                self.assertAlmostEqual(force[2], expected)
++                np.testing.assert_allclose(load, phi*expected/f.M_modal, atol=1e-12)
++
++    def test_limits(self):
++        with self.assertRaises(ValueError):
++            PhaseSimulator(PlatePlant())
++        s = PhaseSimulator(plate(x_pass_end_tol=.999997))
++        s.reset()
++        with self.assertRaises(ValueError):
++            s.advance(np.nan, 1.)
++        self.assertEqual(s.advance(100., .1).reason, 'pass_complete')
++        self.assertAlmostEqual(s.theta, s.end)
++        with self.assertRaises(RuntimeError):
++            s.advance(100., .1)
++
++    def test_nonlinear_free_vibration(self):
++        from scipy.integrate import solve_ivp
++        b = plate()
++        s = PhaseSimulator(b)
++        initial = np.zeros(b.state_dim)
++        initial[::2] = np.linspace(1e-4, -1e-4, b.K)
++        s.reset(x0=initial)
++        times, states = [], []
++        for w in [b.omega_min]*20+[b.omega_max]*20:
++            times.append(s.advance(w, 0.).seconds)
++            states.append(s.x)
++        def rhs(t, x):
++            return b.force_module.modal_rhs(x, np.zeros(b.K))
++        ref = solve_ivp(rhs, (0., times[-1]), initial, t_eval=times,
++                        method='DOP853', rtol=1e-11, atol=1e-14)
++        self.assertTrue(ref.success)
++        for sl in (slice(0, None, 2), slice(1, None, 2)):
++            target = ref.y.T[:, sl]
++            err = np.linalg.norm(np.array(states)[:, sl]-target)/np.linalg.norm(target)
++            print('free vibration relative L2', err)
++            self.assertLess(err, .001)
++
++    def test_interior_limit(self):
++        b = plate()
++        s = PhaseSimulator(b)
++        x = np.zeros(b.state_dim)
++        x[1] = 3*b.w_limit*b.omega_min*s.events/(s.pitch*np.max(abs(b.Phi[:, 0])))
++        s.reset(x0=x)
++        sample = s.advance(b.omega_min, 0.)
++        self.assertEqual(sample.reason, 'displacement_limit')
++        self.assertLess(sample.theta, s.pitch/s.events)
++        self.assertGreaterEqual(sample.peak_m, b.w_limit)
