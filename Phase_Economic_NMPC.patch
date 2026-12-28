@@ -1,0 +1,696 @@
+diff --git a/scripts/MPC/PHASE_ECONOMICS.md b/scripts/MPC/PHASE_ECONOMICS.md
+new file mode 100644
+index 0000000..dcfad2c
+--- /dev/null
++++ b/scripts/MPC/PHASE_ECONOMICS.md
+@@ -0,0 +1,104 @@
++# Economic NMPC for phase-domain roughing and finishing
++
++## Apply and run
++
++This incremental patch follows Phase_Reporting_MC.patch. It uses the same plant, Chebyshev history, reduced CasADi transition, MHE, encoder clock and reporting/Monte Carlo modules. It does not change the simulated structural or cutting force equations.
++
++From the repository root, with the patch saved there (or substitute its actual path):
++
++```bash
++git status --short
++git apply --check Phase_Economic_NMPC.patch
++git apply Phase_Economic_NMPC.patch
++python -m scripts.MPC.phase_study --help
++python -m unittest discover -s tests -p "test_phase*.py" -v
++```
++
++The new default objective is economic NMPC. The original objective weakly rewarded depth, penalized inverse spindle speed and weighted physical velocity strongly. In particular it used an axial floor of 0.01 mm, which prevented exact zero depth but allowed a physically unproductive pass. The current formulation has a defined productive floor and directly rewards nominal material removal rate.
++
++## Mathematical definition
++
++All lengths in the removal expressions below use mm and the physical time uses seconds. With p=2π/Z, f_z in mm/tooth and fixed radial width a_e, the advance per radian is c_f=f_z/p. At angular prediction stage i of length Δθ_i with held physical command (ω_i,a_i), nominal swept volume and time are
++
++    ΔV_i = a_e c_f α_i a_i Δθ_i
++    Δt_i = Δθ_i / ω_i
++
++where α_i is the fraction of nominal feed travel inside the pass. It is obtained from the existing geometric progress row, independent of the instantaneous tooth gate. The final interval can be shorter. Tooth engagement already affects the dynamic force; multiplying swept-volume progress by the tooth gate would double-count engagement.
++
++The horizon mean nominal MRR R = ΣΔV_i / ΣΔt_i. For roughing, define a_ref as the configured upper axial bound (plant ap_max if no cap is supplied). For finishing, a_ref is the fixed known depth. Let R_ref = a_e c_f a_ref ω_max. The dimensionless rate is
++
++    r = R/R_ref
++      = Σ(Δθ_i α_i a_i/a_ref) / Σ(Δθ_i ω_max/ω_i).
++
++This is the physical-time average nominal removal rate over the predicted interval. At constant input and full feed engagement it equals (a_i/a_ref)(ω_i/ω_max). Using an arithmetic mean of a_i ω_i on the angular grid would give a different quantity for variable speed. With fixed finishing depth the numerator is independent of the speed, so maximizing R is equivalent to minimizing the horizon physical duration. Geometry still advances by fixed phase increments.
++
++Let β_i = Δθ_i/Δθ, with Δθ the nominal encoder increment. Let L_i be the equally weighted mean over four sensors and the prediction substep endpoints of K_w(w/w_ref)^2 + K_v(v/v_ref)^2. The terminal L_N uses the last predicted output at the four sensors. Define ρ_i = (u_i-u_{i-1}) / (rate_limits Δθ/ω_{i-1}) componentwise for the actuated components. First move uses nominal prehistory. For blocked controls, ρ is charged only at the start of each block.
++
++    J = -K_R r
++        + [Σ β_i (L_i + K_ω(ω_i/ω_max)^2 + 1000 s_i²)
++           + Σ_block K_Δ ||ρ_i||²] / Σ β_i
++        + 0.05 L_N.
++
++The speed magnitude penalty is a dimensionless operating preference, not spindle electrical energy. Velocity cost is a mild regularizer. The stage cost is phase averaged, and the economic rate is physical-time averaged. Both conventions are explicit. No new optimization states, integrator, stock evolution or nonlinear hard constraints have been introduced. The denominator is positive for the permitted positive speeds. The existing NLP remains nonconvex due to regenerative dynamics; local solver convergence does not establish a global optimum.
++
++The predicted sensor displacement must satisfy |w| ≤ (0.8+s_i) w_limit, 0 ≤ s_i ≤ 0.2, on prediction substep endpoints. At w_limit=4 mm the soft guard is 3.2 mm and the hard predicted bound is 4 mm. Plant safety monitoring remains active at accepted integration nodes. Model reduction, discretization, disturbances and estimator error can still lead to a plant safety stop.
++
++For roughing enforce a_min_productive ≤ a_i ≤ a_cap at each stage. Start at an admissible depth. No depth variable is introduced in finishing. Safety never silently relaxes the depth floor; if no feasible command is found, the run records failure. The positive lower bound enforces a minimum nominal depth, not actual net material removal; this simulator does not update the machined surface. Select the floor/cap from the machining specification. A highly productive pass may require a much larger floor than the default. If a given floor is infeasible, report the failure and rethink the operating specification separately.
++
++## Initial tuning values
++
++| Quantity | Roughing | Finishing |
++|---|---:|---:|
++| K_R | 1 | 1 |
++| K_w | 0.25 | 1 |
++| w_ref (mm) | 4 | 0.5 |
++| K_v | 0.02 | 0.02 |
++| v_ref (m/s) | 0.4 | 0.1 |
++| K_ω | 0.005 | 0.1 |
++| K_Δ | 0.001 | 0.001 |
++| minimum axial depth (mm) | 0.1 | fixed depth |
++| upper axial depth | plant cap (12 mm in current default) | fixed depth |
++| speed slew (rad/s²) | 20000 | 20000 |
++| depth slew (mm/s) | 20 | n/a |
++
++These settings are engineering starting values, not experimentally identified weights. The velocity reference is separate from the safety bound. The safety limit is unchanged in finishing; the smaller displacement reference gives a stronger quality objective. Set a smaller reference or higher weight if finish quality requires it. A specified surface tolerance requires a surface-error model or appropriate measured output; a sensor displacement reference alone does not certify surface finish.
++
++CLI overrides are --mrr-weight, --displacement-weight, --displacement-ref-mm, --velocity-weight, --velocity-ref, --speed-weight, --move-weight, --min-depth, --max-depth, --speed-rate and --depth-rate. For finishing, only --depth sets axial depth. Use the same cap and references when comparing weights, since changing the depth cap also changes R_ref. The effective roughing cap may be less than the plant's upper bound to reflect cutting-tool/stock limitations. Bounds do not change the plant's stock or stiffness.
++
++## Representative experiments
++
++Use fresh directories. Example four sensor coordinates (m) and uncertainty levels are illustrative. These commands use 40 events/pitch, 400 accepted nominal integration steps/pitch, two prediction substeps and an 8-event MHE window unless overridden. Start with:
++
++```bash
++python -m scripts.MPC.phase_study roughing results/econ_R --points .83 .2 .83 .83 .42 .2 .42 .83 --rpm 2000 --depth .1 --count 160 --horizon 12 --block 2
++python -m scripts.MPC.phase_study finishing results/econ_F --points .83 .2 .83 .83 .42 .2 .42 .83 --rpm 2000 --depth .1 --count 120 --horizon 12 --block 2
++python -m scripts.MPC.phase_study roughing results/econ_challenge --points .83 .2 .83 .83 .42 .2 .42 .83 --rpm 800 --depth 1 --min-depth .5 --max-depth 3 --count 600 --horizon 8 --block 2
++```
++
++At 800 rpm and 1 mm the open-loop baseline previously reached the 4 mm safety limit during interval 469. The study retains it and continues the closed run; a nonzero exit reports incomplete trial(s). Compare outcomes and common support, not full-duration scalar improvements when supports differ.
++
++Preliminary horizon study: repeat at H=12,20,40 and block=2/4 (use comparable and affordable configurations). At 40 events/pitch, H=40 covers one full regenerative pitch; H=12 only 0.3 pitch. Test refinement to four prediction substeps. Retain an 8-event MHE default and test 16 if needed. Changing MHE weights to make the controller aggressive would confound estimation with economic tuning.
++
++Example of a specified productive roughing range with a larger initial depth:
++
++```bash
++python -m scripts.MPC.phase_study roughing results/econ_productive --points .83 .2 .83 .83 .42 .2 .42 .83 --rpm 2000 --depth 1 --min-depth 1 --max-depth 3 --count 400 --horizon 40 --block 4
++```
++
++Example more restrictive finishing vibration target:
++
++```bash
++python -m scripts.MPC.phase_study finishing results/econ_quality --points .83 .2 .83 .83 .42 .2 .42 .83 --rpm 2000 --depth .1 --displacement-ref-mm .1 --speed-weight .1 --count 160 --horizon 12 --block 2
++```
++
++Vary one weight at a time, for example K_R=0.5,1,2; K_w=0.25,0.5,1 for roughing; K_ω=0.005,0.025,0.1. Keep the references, cap, floor, rate limits, grid, initial operating point and uncertainty streams fixed during each comparison. Check MRR, minimum and travel-weighted mean depth, peak/limit, safety stops, RMS, duration, and effort. Choose the largest reliable productivity compatible with the required vibration/quality constraints. Repeat selected designs under the same Monte Carlo scenarios using the existing --replicas option. Do not pool different weights into one ensemble.
++
++The inherited spindle slew of 20000 rad/s² is approximately 190986 rpm/s. This is very fast and requires actuator validation. The depth rate permits only about 0.00375 mm per encoder interval at 2000 rpm, decreasing as speed increases. Moving from 0.1 to 3 mm would require at least 0.145 s at 20 mm/s, even without vibration effects. A short run therefore cannot establish steady-state productivity. Use known machine-specific rate limits rather than increasing the rate to achieve a desired result. These are sampled command constraints, not actuator dynamics or measured power/energy.
++
++## Output and acceptance
++
++Open the index.html in each output folder. New figures are open_productivity.png, closed_productivity.png and objective_components.png (closed only). They show interval nominal MRR, running physical-time MRR, axial depth, travel-weighted depth, predicted horizon MRR and all weighted cost terms. The six-column economics array contains signed MRR term, vibration including terminal term, speed term, move term, slack term and predicted horizon physical MRR in mm³/s. The first five columns sum to the reported NMPC objective. Older archives can replot their measured productivity metrics, while cost breakdown needs a new run.
++
++summary.json records resolved settings, depth bounds, min_applied_depth_mm, travel_weighted_depth_mm, nominal_depth_floor_met and nominal_productive_pass_complete. The last flag requires actual simulated pass termination with the depth floor satisfied. 'budget' is a requested short run, not pass completion. The volume is nominal swept volume and the metrics cannot establish stock removal when chip contact is lost or stock is already removed. A full pass at the default 900 mm nominal travel and .2 mm/tooth requires around 180000 encoder intervals, and may be computationally expensive.
++
++Use physically appropriate sensor positions, actuator limits, material/stock cap and finish requirements before publication. Real-time solution feasibility remains unresolved, and model-predicted safety alone does not establish real-world safety.
+diff --git a/scripts/MPC/phase_control.py b/scripts/MPC/phase_control.py
+index ae085cd..36e2c4b 100644
+--- a/scripts/MPC/phase_control.py
++++ b/scripts/MPC/phase_control.py
+@@ -1,6 +1,7 @@
+ """Shared angular transition, finite-window MHE, and economic NMPC."""
+ 
+ from collections import deque
++from dataclasses import dataclass
+ from functools import lru_cache
+ from time import perf_counter
+ 
+@@ -317,10 +318,83 @@ class Estimator:
+         return self.current, elapsed
+ 
+ 
++@dataclass(frozen=True)
++class EconomicSettings:
++    """Dimensionless economic objective and sampled actuator limits.
++
++    Depth bounds are in mm; velocity in m/s; angular speed rate in rad/s².
++    The plant safety limit is independent of displacement cost scaling.
++    """
++
++    mrr_weight: float = 1.0
++    displacement_weight: float = 0.25
++    displacement_ref_mm: float = 4.0
++    velocity_weight: float = 0.02
++    velocity_ref: float = 0.4
++    speed_weight: float = 0.005
++    move_weight: float = 0.001
++    min_depth: float = 0.1
++    max_depth: float | None = None
++    speed_rate: float = 20000.0
++    depth_rate: float = 20.0
++
++    @classmethod
++    def for_mode(cls, rough, **overrides):
++        defaults = (
++            {}
++            if rough
++            else dict(
++                displacement_weight=1.0,
++                displacement_ref_mm=0.5,
++                velocity_ref=0.1,
++                speed_weight=0.1,
++            )
++        )
++        return cls(**(defaults | {k: v for k, v in overrides.items() if v is not None}))
++
++    def __post_init__(self):
++        for key, val in vars(self).items():
++            if val is None and key == "max_depth":
++                continue
++            if not np.isfinite(val) or val < 0:
++                raise ValueError(f"Invalid economic setting: {key}")
++        if (
++            min(
++                self.displacement_ref_mm,
++                self.velocity_ref,
++                self.min_depth,
++                self.speed_rate,
++                self.depth_rate,
++            )
++            <= 0
++        ):
++            raise ValueError("Require positive references, productive depth and rates")
++
++    def bounds(self, b, fixed):
++        if not b.control_ap:
++            if not 0 < fixed or not b.ap_min <= fixed <= b.ap_max:
++                raise ValueError("Invalid fixed finishing depth")
++            return float(fixed), float(fixed)
++        lo = max(self.min_depth, b.ap_min)
++        hi = b.ap_max if self.max_depth is None else self.max_depth
++        if not lo <= hi <= b.ap_max:
++            raise ValueError("Productive floor and depth cap must lie within plant bounds")
++        return lo, hi
++
++    @property
++    def rates(self):
++        return np.array([self.speed_rate, self.depth_rate])
++
++
++def normalized_mrr(volume, time):
++    """Volume in units of depth_ref*feed*h*ae; time in units h/omega_max."""
++    return volume / time
++
++
+ class Controller:
+     """Condensed single shooting with optional angular control move blocking."""
+ 
+-    def __init__(self, m, previous, n=8, block=1, terminal=False):
++    def __init__(self, m, previous, n=8, block=1, terminal=False, settings=None):
+         if min(n, block) < 1:
+             raise ValueError("Positive horizon and move block required")
+         self.m, self.prev, self.n = m, np.array(previous, float), n
+@@ -332,6 +406,14 @@ class Controller:
+             b.omega_min <= self.prev[0] <= b.omega_max and b.ap_min <= self.prev[1] <= b.ap_max
+         ):
+             raise ValueError("Previous command outside physical bounds")
++        self.settings = c = (
++            settings if settings is not None else EconomicSettings.for_mode(b.control_ap)
++        )
++        self.depth_low, self.depth_high = c.bounds(b, self.prev[1])
++        if not self.depth_low <= self.prev[1] <= self.depth_high:
++            raise ValueError("Initial/applied depth must satisfy the productive depth range")
++        self.lower = np.array([b.omega_min, self.depth_low])
++        self.upper = np.array([b.omega_max, self.depth_high])
+         if not b.control_ap and self.prev[1] != m.sim.fixed:
+             raise ValueError("Finishing depth must match the simulator")
+         self.o = o = ca.Opti()
+@@ -341,22 +423,25 @@ class Controller:
+         self.moves = o.variable(2 if b.control_ap else 1, int(np.ceil(n / block)))
+         self.slack = o.variable(1, n)
+         o.subject_to(o.bounded(0, self.slack, 0.2))
+-        prev, x, cost = self.P, self.X, 0
++        prev, x = self.P, self.X
+         controls = []
++        volume, time, total_phase, move_cost = 0, 0, 0, 0
++        vibration_cost, speed_cost, slack_cost = 0, 0, 0
++        wscale = c.displacement_ref_mm * 1e-3
+         for i in range(n):
+             dt = m.h / prev[0]
+             w = self.moves[0, i // block] * b.omega_max
+-            ap = self.moves[1, i // block] * b.ap_max if b.control_ap else self.P[1]
+-            du = (w - prev[0]) / (20000 * dt)
++            ap = self.moves[1, i // block] * self.depth_high if b.control_ap else self.P[1]
++            du = (w - prev[0]) / (c.speed_rate * dt)
+             if b.control_ap:
+-                du = ca.vertcat(du, (ap - prev[1]) / (20 * dt))
++                du = ca.vertcat(du, (ap - prev[1]) / (c.depth_rate * dt))
+             u = ca.vertcat(w, ap)
+             controls.append(u)
+             if i % block == 0:
+                 o.subject_to(o.bounded(-1, du, 1))
+                 o.subject_to(o.bounded(b.omega_min, w, b.omega_max))
+                 if b.control_ap:
+-                    o.subject_to(o.bounded(max(0.01, b.ap_min), ap, b.ap_max))
++                    o.subject_to(o.bounded(self.depth_low, ap, self.depth_high))
+             g = self.G[:, m.substeps * i : m.substeps * (i + 1)]
+             tail = terminal and i == n - 1
+             transition = m.tail_transition if tail else m.transition
+@@ -365,24 +450,46 @@ class Controller:
+                 self.predicted = y[:, -1]
+             z = y[:4, :] / b.w_limit
+             o.subject_to(ca.vec(ca.vertcat(z, -z)) <= 0.8 + self.slack[i])
+-            # Uniform phase-weighted mean over prediction substep endpoints.
+-            vibration = (ca.sumsqr(z) + 0.1 * ca.sumsqr(y[4:, :] / 0.1)) / (4 * m.substeps)
++            # Integrate dimensionless volume and time over the angular horizon.
++            # The nominal swept length, not instantaneous tooth engagement, sets volume.
+             ratio = m.tail / m.h if tail else 1.0
+-            cost += ratio * (vibration + 0.03 * b.omega_min / w + 1000 * self.slack[i] ** 2)
++            active = ca.sum2(g[-1, :]) / m.substeps
++            volume += ratio * active * ap / self.depth_high
++            time += ratio * b.omega_max / w
++            total_phase += ratio
++
++            vibration = (
++                c.displacement_weight * ca.sumsqr(y[:4, :] / wscale)
++                + c.velocity_weight * ca.sumsqr(y[4:, :] / c.velocity_ref)
++            ) / (4 * m.substeps)
++            vibration_cost += ratio * vibration
++            speed_cost += ratio * c.speed_weight * (w / b.omega_max) ** 2
++            slack_cost += ratio * 1000 * self.slack[i] ** 2
+             if i % block == 0:
+-                cost += 0.001 * ca.sumsqr(du)
+-            if b.control_ap:
+-                cost -= ratio * 0.1 * ca.sum2(g[-1, :]) / m.substeps * ap / b.ap_max
++                move_cost += c.move_weight * ca.sumsqr(du)
+             prev = u
+         self.first = controls[0]
+         self.controls = ca.horzcat(*controls)
+         self.solution = None
+-        setup(
+-            o,
+-            cost
+-            + (ca.sumsqr(m.observe(x)[:4] / b.w_limit) + 0.1 * ca.sumsqr(m.observe(x)[4:] / 0.1))
+-            / 4,
++        self.predicted_mrr = normalized_mrr(volume, time)
++        terminal_y = m.observe(x)
++        terminal_cost = (
++            c.displacement_weight * ca.sumsqr(terminal_y[:4] / wscale)
++            + c.velocity_weight * ca.sumsqr(terminal_y[4:] / c.velocity_ref)
++        ) / 4
++        # Keep diagnostic terms identical to the actual symbolic objective.
++        self.cost_terms = ca.vertcat(
++            -c.mrr_weight * self.predicted_mrr,
++            vibration_cost / total_phase + 0.05 * terminal_cost,
++            speed_cost / total_phase,
++            move_cost / total_phase,
++            slack_cost / total_phase,
++        )
++        self.mrr_reference = (
++            b.ae_default * b.feed_per_tooth_mm * b.N * b.omega_max / (2 * np.pi) * self.depth_high
+         )
++        self.economic_output = ca.vertcat(self.cost_terms, self.mrr_reference * self.predicted_mrr)
++        setup(o, ca.sum1(self.cost_terms))
+ 
+     def command(self, k, x):
+         m, b = self.m, self.m.b
+@@ -401,12 +508,12 @@ class Controller:
+         for i, g in enumerate(geometry):
+             if i % self.block == 0:
+                 target = u if self.solution is None else self.solution[:, min(i + 1, self.n - 1)]
+-                delta = np.array([20000.0, 20.0]) * m.h / u[0]
++                delta = self.settings.rates * m.h / u[0]
+                 u = np.clip(target, u - delta, u + delta)
+-                u = np.clip(u, [b.omega_min, max(0.01, b.ap_min)], [b.omega_max, b.ap_max])
++                u = np.clip(u, self.lower, self.upper)
+                 if not b.control_ap:
+                     u[1] = self.prev[1]
+-                moves.append((u / [b.omega_max, b.ap_max])[: self.moves.size1()])
++                moves.append((u / self.upper)[: self.moves.size1()])
+             F = m.tail_transition if self.terminal and i == self.n - 1 else m.transition
+             out, y = F(x, u, g, np.zeros(3))
+             x = np.asarray(out).ravel()
+@@ -421,14 +528,17 @@ class Controller:
+             np.max(sol.value(self.slack)),
+             np.asarray(sol.value(self.predicted)).ravel(),
+         ]
++        self.economics = np.asarray(sol.value(self.economic_output)).reshape(-1)
++        if not np.isfinite(self.economics).all():
++            raise RuntimeError("Invalid economic diagnostic")
+         self.solution = np.asarray(sol.value(self.controls)).reshape(2, self.n)
+         u = np.asarray(sol.value(self.first)).ravel()
+         # Numerical tolerance only: verify actual command after clipping.
+-        u = np.clip(u, [b.omega_min, b.ap_min], [b.omega_max, b.ap_max])
++        u = np.clip(u, self.lower, self.upper)
+         if not b.control_ap:
+             u[1] = self.prev[1]
+         if not np.isfinite(u).all() or np.any(
+-            np.abs(u - self.prev) > np.array([20000.0, 20.0]) * m.h / self.prev[0] + 1e-7
++            np.abs(u - self.prev) > self.settings.rates * m.h / self.prev[0] + 1e-7
+         ):
+             raise RuntimeError("Command violates physical slew limit")
+         return u, t
+diff --git a/scripts/MPC/phase_report.py b/scripts/MPC/phase_report.py
+index 02530ea..ae1ab40 100644
+--- a/scripts/MPC/phase_report.py
++++ b/scripts/MPC/phase_report.py
+@@ -97,6 +97,34 @@ def diagnostics(path, name, r, events):
+     ax[2].plot(t, travel)
+     ax[3].plot(t, np.r_[0, np.cumsum(np.diff(travel) * b[:, 1] * r["ae"])])
+     save(fig, path / f"{name}_growth.png")
++    fig, ax = panels(
++        title,
++        [
++            "Nominal MRR [mm³/s]",
++            "Cumulative MRR [mm³/s]",
++            "Applied depth [mm]",
++            "Travel-weighted depth [mm]",
++        ],
++    )
++    dv = np.diff(travel) * b[:, 1] * r["ae"]
++    dt = np.diff(a[:, 1])
++    ax[0].stairs(dv / dt, t, baseline=None)
++    ax[1].plot(t[1:], np.cumsum(dv) / np.cumsum(dt))
++    ax[2].stairs(b[:, 1], t, baseline=None)
++    distance = travel[1:]
++    ax[3].plot(
++        t[1:],
++        np.divide(
++            np.cumsum(dv), r["ae"] * distance, out=np.full(len(b), np.nan), where=distance > 0
++        ),
++    )
++    if r.get("productive_depth_floor_mm") is not None:
++        for panel in ax[2:]:
++            panel.axhline(
++                r["productive_depth_floor_mm"], color="k", ls="--", label="Configured depth floor"
++            )
++        ax[2].legend()
++    save(fig, path / f"{name}_productivity.png")
+     if n >= 8 * events:
+         # Exclude startup tooth and incomplete terminal pitch.
+         w = a[events : end[-1], 3:7] * 1e6
+@@ -195,6 +223,25 @@ def diagnostics(path, name, r, events):
+             err = d[:upto, 2 + i : 6 + i] - a[1 : upto + 1, 3 + i : 7 + i]
+             ax[j + 3].plot(t[1 : upto + 1], np.sqrt(np.mean(err**2, axis=1)) * scale)
+         save(fig, path / "optimizer.png")
++    if "economics" in r:
++        econ = r["economics"]
++        if econ.shape != (len(b), 6) or not np.isfinite(econ).all():
++            raise ValueError("Invalid economic cost diagnostics")
++        np.testing.assert_allclose(econ[:, :5].sum(axis=1), r["decisions"][:, 0], atol=1e-9)
++        fig, ax = panels(
++            title,
++            [
++                "Predicted horizon\nMRR [mm³/s]",
++                "MRR contribution",
++                "Vibration contribution",
++                "Speed contribution",
++                "Move contribution",
++                "Slack contribution",
++            ],
++        )
++        for panel, column in zip(ax, (5, 0, 1, 2, 3, 4)):
++            panel.plot(t[:-1], econ[:, column])
++        save(fig, path / "objective_components.png")
+ 
+ 
+ def render(path):
+@@ -267,6 +314,8 @@ def scalar_stats(rows):
+         "peak_m",
+         "mean_mrr_mm3_s",
+         "nominal_volume_mm3",
++        "travel_weighted_depth_mm",
++        "min_applied_depth_mm",
+         "seconds",
+         "mhe_true_w_rmse_m",
+         "mhe_true_v_rmse_m_s",
+@@ -433,10 +482,14 @@ def aggregate(path):
+             sd = arrays["intervals_sd"][:, j] * scale
+             axes[j].stairs(mean, phase, baseline=None)
+             if np.any(sd > 0):
+-                axes[j].stairs(mean+sd, phase, baseline=mean-sd, fill=True, alpha=.18, color="C0")
++                axes[j].stairs(
++                    mean + sd, phase, baseline=mean - sd, fill=True, alpha=0.18, color="C0"
++                )
+         axes[-1].step(phase, arrays["sensors_n"], where="post", label="Sensors")
+-        axes[-1].stairs(arrays["intervals_n"], phase, baseline=None, label="Full intervals", ls="--")
+-        axes[-1].set_ylim(0,len(records)+0.5)
++        axes[-1].stairs(
++            arrays["intervals_n"], phase, baseline=None, label="Full intervals", ls="--"
++        )
++        axes[-1].set_ylim(0, len(records) + 0.5)
+         axes[-1].yaxis.get_major_locator().set_params(integer=True)
+         axes[-1].legend()
+         save(fig, path / f"{name}_ensemble_response.png")
+@@ -451,7 +504,7 @@ def aggregate(path):
+                     name,
+                 )
+             axes[-1].step(phase, arrays["mhe_n"], where="post")
+-            axes[-1].set_ylim(0,len(records)+0.5)
++            axes[-1].set_ylim(0, len(records) + 0.5)
+             axes[-1].yaxis.get_major_locator().set_params(integer=True)
+             save(fig, path / "ensemble_mhe.png")
+     gallery(path)
+diff --git a/scripts/MPC/phase_study.py b/scripts/MPC/phase_study.py
+index d7ebf2f..2568ec0 100644
+--- a/scripts/MPC/phase_study.py
++++ b/scripts/MPC/phase_study.py
+@@ -8,7 +8,7 @@ from time import perf_counter
+ import numpy as np
+ from custom_rl.plants.plate import PlatePlant
+ from custom_rl.plants.phase_simulator import PhaseSimulator
+-from .phase_control import Model, Estimator, Controller
++from .phase_control import Model, Estimator, Controller, EconomicSettings
+ 
+ 
+ class StudyPlant(PhaseSimulator):
+@@ -26,6 +26,13 @@ class StudyPlant(PhaseSimulator):
+         self.phase_energy += (self.theta - phase) * mean
+ 
+ 
++def settings_from_config(cfg):
++    return EconomicSettings.for_mode(
++        cfg.mode == "roughing",
++        **{k: getattr(cfg, k, None) for k in EconomicSettings.__dataclass_fields__},
++    )
++
++
+ def run(cfg, closed):
+     rough = cfg.mode == "roughing"
+     initial_sd = getattr(cfg, "initial_std", (0.0, 0.0))
+@@ -48,9 +55,13 @@ def run(cfg, closed):
+     s = StudyPlant(b, steps=cfg.steps, events=cfg.events, noise=cfg.noise, regeneration=regen)
+     y = s.reset(cfg.seed, y_cutter=cfg.line)
+     u = np.array([cfg.rpm * np.pi / 30, cfg.depth])
+-    if not (b.omega_min <= u[0] <= b.omega_max and max(0.01, b.ap_min) <= u[1] <= b.ap_max):
++    if not (b.omega_min <= u[0] <= b.omega_max and 0 < u[1] and b.ap_min <= u[1] <= b.ap_max):
+         raise ValueError("Invalid starting command")
+     initial = u.copy()
++    settings = settings_from_config(cfg)
++    depth_range = settings.bounds(b, cfg.depth)
++    if closed and not depth_range[0] <= cfg.depth <= depth_range[1]:
++        raise ValueError("Start roughing within --min-depth and --max-depth")
+     m = None
+     if closed and not y.reason:
+         m = Model(s, substeps=getattr(cfg, "prediction_substeps", 2))
+@@ -61,10 +72,11 @@ def run(cfg, closed):
+             min(cfg.horizon, m.last + 1),
+             getattr(cfg, "block", 1),
+             cfg.horizon >= m.last + 1,
++            settings,
+         )
+         x = mhe.current
+     samples, intervals, estimates = [], [], []
+-    cutting, decisions = [], []
++    cutting, decisions, economics = [], [], []
+     failed_decision_s = None
+     failure_phase = None
+     status = "budget"
+@@ -95,7 +107,7 @@ def run(cfg, closed):
+                 n = min(cfg.horizon, remaining)
+                 terminal = remaining <= cfg.horizon
+                 if n != mpc.n or terminal != mpc.terminal:
+-                    mpc = Controller(m, mpc.prev, n, getattr(cfg, "block", 1), terminal)
++                    mpc = Controller(m, mpc.prev, n, getattr(cfg, "block", 1), terminal, settings)
+                 u, tm = mpc.command(k, x)
+             except (RuntimeError, FloatingPointError) as exc:
+                 failed_decision_s = perf_counter() - t0
+@@ -122,14 +134,19 @@ def run(cfg, closed):
+         )
+         if closed:
+             decisions.append(np.r_[mpc.diagnostics, mhe.objective if te else np.nan])
++            economics.append(mpc.economics.copy())
+         intervals.append(
+             [*y.applied, y.peak_m, tm, te, elapsed, residual, *s.energy, *s.phase_energy]
+         )
+     return dict(
++        economic_settings=vars(settings) if closed else None,
++        productive_depth_floor_mm=depth_range[0],
++        productive_depth_cap_mm=depth_range[1],
+         teeth=int(b.N),
+         regeneration=regen,
+         cutting=np.array(cutting).reshape(-1, 5 + 3 * b.N),
+         decisions=np.array(decisions).reshape(-1, 11),
++        economics=np.array(economics).reshape(-1, 6),
+         nodes=np.array(samples),
+         intervals=np.array(intervals).reshape(-1, 11),
+         estimates=np.array(estimates),
+@@ -146,7 +163,7 @@ def run(cfg, closed):
+     )
+ 
+ 
+-ARRAYS = ("nodes", "intervals", "estimates", "cutting", "decisions")
++ARRAYS = ("nodes", "intervals", "estimates", "cutting", "decisions", "economics")
+ 
+ 
+ def summary(r):
+@@ -168,6 +185,16 @@ def summary(r):
+     out["peak_m"] = float(max(b[:, 2].max(), np.max(abs(a[0, 3:7]))))
+     out["nominal_volume_mm3"] = float(-1000 * r["ae"] * (np.diff(a[:, 2]) @ b[:, 1]))
+     out["mean_mrr_mm3_s"] = out["nominal_volume_mm3"] / dt.sum()
++    travel_mm = -1000 * np.diff(a[:, 2])
++    if travel_mm.sum() > 0:
++        out["travel_weighted_depth_mm"] = float(travel_mm @ b[:, 1] / travel_mm.sum())
++    floor = r.get("productive_depth_floor_mm")
++    if floor is not None:
++        out["min_applied_depth_mm"] = float(b[:, 1].min())
++        out["nominal_depth_floor_met"] = bool(np.all(b[:, 1] >= floor - 1e-9))
++        out["nominal_productive_pass_complete"] = bool(
++            r["status"] == "pass_complete" and out["nominal_depth_floor_met"]
++        )
+     out["total_variation_rad_s_mm"] = (
+         np.abs(np.diff(np.vstack([r["initial"], b[:, :2]]), axis=0)).sum(0).tolist()
+     )
+@@ -294,7 +321,20 @@ def main():
+     p.add_argument("--initial-std", type=float, nargs=2, default=[0.0, 0.0])
+     p.add_argument("--no-regeneration", action="store_true", help="Open-loop ablation only")
+     p.add_argument("--replicas", type=int, default=1)
++    tunings = p.add_argument_group("Economic NMPC overrides (mode-specific defaults)")
++    for field in EconomicSettings.__dataclass_fields__:
++        tunings.add_argument("--" + field.replace("_", "-"), type=float, default=None)
+     cfg = p.parse_args()
++    if cfg.mode == "finishing" and (cfg.min_depth is not None or cfg.max_depth is not None):
++        p.error("Finishing depth is fixed by --depth")
++    try:
++        settings = settings_from_config(cfg)
++    except ValueError as exc:
++        p.error(str(exc))
++    if cfg.loop != "open" and cfg.mode == "roughing":
++        floor = settings.min_depth
++        if cfg.depth < floor or (cfg.max_depth is not None and cfg.depth > cfg.max_depth):
++            p.error("Initial depth must be within the roughing depth range")
+     if cfg.no_regeneration and cfg.loop != "open":
+         p.error("--no-regeneration requires --loop open")
+     if cfg.replicas < 1 or cfg.seed < 0:
+diff --git a/tests/test_phase_economics.py b/tests/test_phase_economics.py
+new file mode 100644
+index 0000000..9ca7779
+--- /dev/null
++++ b/tests/test_phase_economics.py
+@@ -0,0 +1,111 @@
++import unittest
++from types import SimpleNamespace
++
++import numpy as np
++
++from custom_rl.plants.plate import PlatePlant
++from custom_rl.plants.phase_simulator import PhaseSimulator
++from scripts.MPC.phase_control import Controller, EconomicSettings, Model, normalized_mrr
++from scripts.MPC.phase_study import run, summary
++
++POINTS = (0.83, 0.2, 0.83, 0.83, 0.42, 0.2, 0.42, 0.83)
++
++
++class Economics(unittest.TestCase):
++    def test_horizon_mrr(self):
++        # A partial last interval and distinct commanded depths and speeds.
++        widths = np.array([1.0, 1.0, 0.3])
++        ap = np.array([1.0, 3.0, 2.0])
++        omega = np.array([100.0, 250.0, 400.0])
++        apmax, wmax = 4.0, 400.0
++        coverage = np.array([0.5, 1.0, 1.0])
++        volume = widths @ (coverage * ap / apmax)
++        time = widths @ (wmax / omega)
++        expected = np.sum(widths * coverage * ap) / np.sum(widths / omega) / (apmax * wmax)
++        self.assertAlmostEqual(normalized_mrr(volume, time), expected)
++        self.assertNotAlmostEqual(expected, np.average(ap * omega / (apmax * wmax), weights=widths))
++        self.assertAlmostEqual(normalized_mrr(5 * 2.0 / 4, 5 * 400.0 / 200), 0.25)
++        # A known finishing depth normalizes out, leaving angular-distance / time.
++        self.assertAlmostEqual(
++            normalized_mrr(widths.sum(), widths @ (wmax / omega)),
++            widths.sum() / np.sum(widths / omega) / wmax,
++        )
++
++    def test_economic_move_and_finishing(self):
++        for rough in [True, False]:
++            b = PlatePlant(
++                sensor_points=np.reshape(POINTS, (4, 2)),
++                randomize_y0=False,
++                control_ap=rough,
++                ap_fixed=1.0,
++            )
++            s = PhaseSimulator(b)
++            s.reset(y_cutter=0.2)
++            m = Model(s)
++            c = EconomicSettings.for_mode(rough)
++            ctrl = Controller(m, [200.0, 1.0], 4, settings=c)
++            u, _ = ctrl.command(0, np.zeros(m.n))
++            # Independently rebuild the actual physical horizon average.
++            omega, ap = ctrl.solution
++            active = np.array([m.geometry(k)[-1, :].mean() for k in range(ctrl.n)])
++            volume = b.ae_default * 1000 * s.feed * m.h * np.dot(active, ap)
++            elapsed = (m.h / omega).sum()
++            np.testing.assert_allclose(ctrl.economics[5], volume / elapsed, rtol=1e-10)
++            np.testing.assert_allclose(ctrl.economics[:5].sum(), ctrl.diagnostics[0], atol=1e-10)
++            self.assertGreater(u[0], 200.0)
++            if rough:
++                self.assertGreater(u[1], 1.0)
++            else:
++                self.assertEqual(u[1], 1.0)
++            self.assertTrue(np.all(np.abs(u - [200.0, 1.0]) <= c.rates * m.h / 200.0 + 1e-7))
++
++    def test_bounds_and_configuration(self):
++        with self.assertRaises(ValueError):
++            EconomicSettings(min_depth=0.0)
++        with self.assertRaises(ValueError):
++            EconomicSettings(speed_weight=float("nan"))
++        b = PlatePlant(sensor_points=np.reshape(POINTS, (4, 2)), randomize_y0=False)
++        s = PhaseSimulator(b)
++        s.reset(y_cutter=0.2)
++        m = Model(s)
++        settings = EconomicSettings.for_mode(True, min_depth=0.3, max_depth=1.5, depth_rate=7.0)
++        with self.assertRaises(ValueError):
++            Controller(m, [200.0, 0.1], 4, settings=settings)
++        ctrl = Controller(m, [200.0, 0.3], 4, settings=settings)
++        u, _ = ctrl.command(0, np.zeros(m.n))
++        self.assertGreaterEqual(u[1], 0.3)
++        self.assertLessEqual(u[1], 0.3 + 7 * m.h / 200 + 1e-7)
++        with self.assertRaises(ValueError):
++            EconomicSettings(max_depth=20).bounds(b, 0.3)
++
++    def test_study_metrics(self):
++        c = SimpleNamespace(
++            mode="roughing",
++            points=POINTS,
++            rpm=2000.0,
++            depth=0.3,
++            count=11,
++            horizon=4,
++            steps=400,
++            events=40,
++            line=0.2,
++            seed=42,
++            noise=[0.0, 0.0],
++            disturbance=0.0,
++            min_depth=0.3,
++            max_depth=1.5,
++            depth_rate=7.0,
++        )
++        r = run(c, True)
++        out = summary(r)
++        self.assertEqual(r["status"], "budget", r["error"])
++        self.assertTrue(out["nominal_depth_floor_met"])
++        self.assertFalse(out["nominal_productive_pass_complete"])
++        self.assertGreater(out["travel_weighted_depth_mm"], 0.3)
++        np.testing.assert_allclose(
++            r["economics"][:, :5].sum(axis=1), r["decisions"][:, 0], atol=1e-10
++        )
++        self.assertTrue(np.all(r["economics"][:, 5] > 0))
++        a, b = r["nodes"], r["intervals"]
++        dv = 28.0 * (-1000 * np.diff(a[:, 2])) * b[:, 1]
++        np.testing.assert_allclose(out["mean_mrr_mm3_s"], dv.sum() / np.diff(a[:, 1]).sum())

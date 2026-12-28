@@ -1,0 +1,1051 @@
+diff --git a/custom_rl/plants/phase_simulator.py b/custom_rl/plants/phase_simulator.py
+index 6e4029e..a6efed0 100644
+--- a/custom_rl/plants/phase_simulator.py
++++ b/custom_rl/plants/phase_simulator.py
+@@ -24,7 +24,8 @@ class PhaseSimulator:
+     No physical clock drives propagation or random sampling.
+     """
+ 
+-    def __init__(self, plant, *, steps=400, events=40, noise=(0., 0.)):
++    def __init__(self, plant, *, steps=400, events=40, noise=(0., 0.), regeneration=True):
++        self.regeneration = regeneration
+         self.plant = b = plant
+         self.force = f = b.force_module
+         if (b.control_ae or b.contact_model != 'centre' or b.use_process_damping
+@@ -78,6 +79,7 @@ class PhaseSimulator:
+         if self.x.shape != x.shape or not np.isfinite(self.x).all():
+             raise ValueError("Invalid interleaved modal initial state")
+         self.x.flags.writeable = False
++        self.event_force = None
+         self.history.clear()
+         self.theta = self.seconds = 0.
+         self.index = 0
+@@ -106,7 +108,7 @@ class PhaseSimulator:
+         h = end-a
+         if h <= 0:
+             raise ArithmeticError("Non-increasing phase")
+-        old = len(self.history) == self.history.maxlen
++        old = self.regeneration and len(self.history) == self.history.maxlen
+         if old:
+             start, left, right, speed, stamp, width = self.history[0]
+             if abs(a-start-self.pitch) > 1e-9 or h > width+1e-9:
+@@ -126,9 +128,11 @@ class PhaseSimulator:
+             else:
+                 delayed, tau = state, 0.
+             geometry = (theta, self.xy(theta), self.xy(theta-self.pitch), a+h/2)
+-            _, load, _ = self.force.compute_face_milling_force(
++            _, load, info = self.force.compute_face_milling_force(
+                 now, state, delayed, omega, ap, self.plant.ae_default,
+                 tau_s=tau, delay_available=old, phase_geometry=geometry)
++            if c == 0 and self.event_force is None:
++                self.event_force = info  # right-hand load at the command event
+             dx = self.force.modal_rhs(state, load)
+             dx[1::2] += disturbance
+             return dx/omega
+@@ -157,6 +161,7 @@ class PhaseSimulator:
+         tooth, j = divmod(self.index, self.events)
+         # Optional modal acceleration in m/s^2, iid per angular event.
+         d = b.dynamics_uncertainty_std*self.drive.standard_normal(b.K)
++        self.event_force = None
+         peak = self._peak()
+         self.reason = 'incomplete_advance'  # require reset after numerical failure
+         for node in self.mesh[self.stops[j]+1:self.stops[j+1]+1]:
+diff --git a/scripts/MPC/PHASE_REPORT.md b/scripts/MPC/PHASE_REPORT.md
+new file mode 100644
+index 0000000..d8c3248
+--- /dev/null
++++ b/scripts/MPC/PHASE_REPORT.md
+@@ -0,0 +1,108 @@
++# Phase-domain milling studies and figures
++
++## Recover previous results first
++
++The original phase_study uses Matplotlib Agg and saves PNGs after both simulations. Nothing pops up. The path is relative to the working directory where you ran Python. Preflight and unit tests produce no study figures. The separate screening snippet in the earlier guide only wrote data. In PowerShell, from your project root, locate any saved data with
++
++```powershell
++Get-Location
++Get-ChildItem -Path . -Recurse -File -Include summary.json,open.npz,closed.npz,sensors.png | Select-Object -ExpandProperty FullName
++```
++
++The patch targets the phase-domain-simulator branch with V2 phase_study, phase_control and phase_simulator. Base Git blobs start with 529f081, c83f450 and 6e4029e respectively. Save local edits first. From the project root with the patch beside it or copied into the root, use the correct patch path.
++
++```bash
++git status --short
++git apply --check Phase_Reporting_MC.patch
++git apply Phase_Reporting_MC.patch
++python -m pip check
++python -m scripts.MPC.phase_study --help
++python -m unittest discover -s tests -p "test_phase*.py" -v
++```
++
++Use the existing project environment with NumPy, SciPy, Gymnasium, CasADi/IPOPT and Matplotlib. Gymnasium is imported by the base package. No training or policy loads. Set OPENBLAS_NUM_THREADS and OMP_NUM_THREADS to 1 before Python if appropriate. Tested with CasADi 3.8.2.
++
++Replot an existing directory after patching. Substitute your actual folder, including one with only the V2 open run and its JSON entry. Each report prints an absolute file URI. Open index.html in your browser. Replotting refreshes named PNGs and index.html in that folder while retaining raw data. Preserve any hand-edited figures first.
++
++```bash
++python -m scripts.MPC.phase_report results/smoke_R
++python -m scripts.MPC.phase_report results/smoke_F
++```
++
++```powershell
++Start-Process (Resolve-Path results/smoke_R/index.html).Path
++```
++
++A V2 archive needs summary.json plus matching NPZ files with 19 node columns, 11 interval columns and, for closed loop, 9 estimate columns. Archived V2 runs assume four teeth. Rerun for absent force, chip or optimization records. An empty directory or a V1 archive cannot reconstruct them.
++
++## Run the suite
++
++Use a fresh output path per simulation. The eight numbers are four example (x,y) pairs in metres. Replace them with measured positions. Input speed is rpm, depth mm and line m. The new runner writes its open report before starting closed loop. Choose --loop open, closed or paired (default). For an ensemble, trial_0000 gets a gallery and other trials retain raw data. Replot any one trial using phase_report on its directory. Exit status is nonzero if any trial terminates abnormally. Inspect the saved status before continuing. Never discard a trial because it reached the limit.
++
++### A. Open-loop screening and regeneration
++
++Run each command separately. The first case below intentionally exercises a safety stop. Avoid chaining with &&. The second disables the dynamic regenerative contribution while retaining static chip load, insert engagement and structural dynamics. This is a numerical control experiment. The comparison requires identical configuration apart from the switch and path.
++
++```bash
++python -m scripts.MPC.phase_study roughing results/regen --loop open --points .83 .2 .83 .83 .42 .2 .42 .83 --rpm 800 --depth 1 --count 600
++python -m scripts.MPC.phase_study roughing results/static --loop open --points .83 .2 .83 .83 .42 .2 .42 .83 --rpm 800 --depth 1 --count 600 --no-regeneration
++python -m scripts.MPC.phase_report results/regen --baseline results/static
++```
++
++Open results/regen/index.html. The comparison uses the common full intervals and complete pitch windows only. The separate plots retain each observed trajectory, including its safety endpoint. At 400 and 800 steps per pitch, the example with regeneration reached the 4 mm limit in interval 469. The disabled case completed 600 intervals with about 1.19 mm peak. Repeat with --steps 800 and new directories. Growth and a matched feedback-off experiment are evidence of regenerative amplification in this model. A large forced response, an order peak or a stop alone cannot establish chatter.
++
++Vary one factor at a time around the reference. The finishing example also tests a second cutter path and a nonzero initial perturbation. These are candidate scenarios, not a stability classification.
++
++```bash
++python -m scripts.MPC.phase_study roughing results/speed --loop open --points .83 .2 .83 .83 .42 .2 .42 .83 --rpm 2000 --depth 1 --count 600
++python -m scripts.MPC.phase_study roughing results/depth --loop open --points .83 .2 .83 .83 .42 .2 .42 .83 --rpm 800 --depth .1 --count 600
++python -m scripts.MPC.phase_study roughing results/line --loop open --points .83 .2 .83 .83 .42 .2 .42 .83 --rpm 800 --depth 1 --line .5 --count 600
++python -m scripts.MPC.phase_study finishing results/perturbed --loop open --points .83 .2 .83 .83 .42 .2 .42 .83 --rpm 1600 --depth .1 --line .5 --initial-std 1e-8 1e-6 --count 600 --seed 12
++```
++
++With identical fixed commands, initial state and noise, both open strategies implement the same plant. A finishing closed run fixes depth, while roughing permits changes to both depth and speed.
++
++### B. Closed and paired studies
++
++```bash
++python -m scripts.MPC.phase_study finishing results/finish --points .83 .2 .83 .83 .42 .2 .42 .83 --count 45 --horizon 4 --noise 1e-7 1e-5 --disturbance .01
++python -m scripts.MPC.phase_study roughing results/closed --loop closed --points .83 .2 .83 .83 .42 .2 .42 .83 --count 85 --horizon 8
++python -m scripts.MPC.phase_study roughing results/rough_pair --loop paired --points .83 .2 .83 .83 .42 .2 .42 .83 --rpm 2000 --depth .1 --count 400 --horizon 40 --block 4
++python -m scripts.MPC.phase_study finishing results/finish_pair --loop paired --points .83 .2 .83 .83 .42 .2 .42 .83 --rpm 2000 --depth .1 --count 400 --horizon 40 --block 4
++```
++
++Start with the short examples. For a stronger challenge repeat the last two commands at 800 rpm, 1 mm and 600 events in fresh folders. Check solver feasibility and report early stops. No suppression guarantee. A 40-event horizon at 40 events per pitch covers one tooth. Compare prediction_substeps 2 and 4 via --prediction_substeps, hold measurement events fixed, and check --estimation_horizon 8 against 16. Test --steps 400 and 800 separately from prediction refinement. Hold initial conditions, seed and commands fixed when checking the plant. Actual wall time can be much longer than simulated time.
++
++### C. Monte Carlo across independent runs
++
++```bash
++python -m scripts.MPC.phase_study roughing results/mc_R --points .83 .2 .83 .83 .42 .2 .42 .83 --count 44 --horizon 4 --noise 1e-7 1e-5 --disturbance .01 --initial-std 1e-8 1e-6 --replicas 3 --seed 42
++python -m scripts.MPC.phase_study finishing results/mc_F --points .83 .2 .83 .83 .42 .2 .42 .83 --count 85 --horizon 8 --noise 1e-7 1e-5 --disturbance .01 --replicas 5 --seed 101
++python -m scripts.MPC.phase_study roughing results/mc_open --loop open --points .83 .2 .83 .83 .42 .2 .42 .83 --count 600 --rpm 800 --depth 1 --disturbance .01 --replicas 5 --seed 101
++python -m scripts.MPC.phase_report results/mc_R
++python -m scripts.MPC.phase_report results/mc_R/trial_0001
++```
++
++These small pilots test wiring. Plan independent experiments for initial state only, disturbance only, measurement noise only and combined sources. For open loop, measurement noise alone changes only measured channels. A closed loop also adjusts the commands. Do not mix rpm, depth or cutter-line groups into a single ensemble. Calibrate scales from data before publication. Material, geometric and coefficient uncertainty remain fixed. No automatic epistemic distribution is assumed.
++
++Each run has independent generator streams for initialization, drive and measurements. Replica zero uses the root seed. Other seeds depend on root and replica index, independent of requested sample count. Paired runs restart with the same seed and share disturbances at the same phase index. Parameter choices and seed are saved for each run. No Monte Carlo samples are evaluated inside MHE, NMPC or RK stages. This is offline evaluation with one causal optimizer per closed trajectory.
++
++Initial modal displacement and physical modal velocity are independent zero-mean Gaussian draws with the two --initial-std scales. At each encoder interval, --disturbance sets the SD of independent modal acceleration perturbations in m/s², held across every integration stage of that interval. --noise sets independent displacement and velocity measurement SDs in m and m/s at each node. These are phase-indexed uncertainties. Changing events per pitch changes their physical correlation and sampling. The model does not represent fixed physical-time white noise. Keep events constant for comparisons.
++
++## Interpret the output
++
++- sensors.png and operation.png show clean sensor response, held commands, accepted peaks relative to the limit, duration, residuals and timings where available. estimation.png distinguishes true, measured and estimated responses. feedback.png separates four-sensor RMSE against truth from residual RMS against measurement, plus moves and deadline ratios.
++- optimizer.png shows optimal horizon cost, maximum predicted slack, window cost and next-node output prediction RMSE. Costs depend on horizon. A truncated safety step has no matching scheduled prediction. A solve starting at node k uses y[k] and past applied controls. Its first move governs interval k, and the predicted output is compared with node k+1. Timing includes online work and diagnostic extraction. Simulated actuation assumes zero computational latency.
++- *_cutting.png uses the first RK stage of the first segment at each encoder event with the newly applied command and right-sided engagement. Chip plots mask disengaged teeth. The delay is absent until history is available. Force peaks between events may be missed. *_growth.png shows per-pitch angular RMS, sensor differences one pitch apart, cutter travel and cumulative nominal swept volume. Pitch differences use full windows of event endpoints. They can include feed-path effects.
++- *_orders.png requires at least eight complete pitches. The first pitch and incomplete tail are discarded. A mean-removed Hann periodogram with E times Z samples/revolution gives displacement PSD in µm² per order. E is events/pitch and Z tooth count. A short record gives coarse resolution. Use longer records and check aliasing before interpreting peaks. An order is cycles/revolution. A variable-speed order spectrum cannot be relabeled in Hz.
++- New NPZ arrays augment the V2 schema in PHASE_STUDY.md. cutting contains Fx,Fy,Fz in N, delay s (zero when inactive), current minus delayed axial displacement mm with zero startup convention, then Z raw thicknesses, Z effective thicknesses in mm and Z engagement flags. decisions has NMPC objective, maximum slack, eight predicted physical sensor outputs and MHE objective (NaN until solved). It has no rows for open loop.
++- ensemble.json contains individual outcomes, status counts, scalar summaries for completed runs and closed-minus-open differences for complete matched pairs. A budget completion covers the requested interval count, which may be shorter than the pass. Report failure counts at each operating point. A small SD among survivors can hide many failures.
++- *_statistics.npz stores phase_rad and mean, sd and n for sensors (four w, four v), optional measured channels, intervals (rpm, depth mm, peak m, angular RMS m and m/s) and completed MHE truth errors (four-sensor RMSE in m and m/s). Interval i spans phase[i] to phase[i+1]. A partial final interval contributes to the observed single-run integrals but is excluded from the common-grid statistics. Figures use µm and mm/s where labeled.
++
++## Statistical definitions
++
++For sensor signal w let P = sum of four w² values divided by four. Compute phase RMS as sqrt(∫P dθ / ∫dθ) and time RMS as sqrt(∫P dθ/ω / ∫dθ/ω). Use the respective trapezoids on accepted plant steps. Velocity follows the same rule. Peak is the largest absolute sensor displacement at accepted nodes. Volume sums radial width × axial depth × travel in consistent mm units. Nominal MRR divides by observed seconds. This omits stock evolution and loss of contact.
++
++For n available independent replicas at fixed phase, mean = Σxᵢ/n and sample SD = sqrt(Σ(xᵢ−mean)²/(n−1)). The code uses an incremental centered sum of squares. Missing data remain absent. SD requires n≥2. Pointwise shading is descriptive variability, not a confidence interval. Support can change after failure. Never infer a causal difference by subtracting two survivor means. Paired scalar differences are computed before taking SD. For a scalar mean, pilot Monte Carlo standard error is s/√n. Plan sample size using a prespecified precision and report uncertainty for failure proportions separately. Repeated samples in one trajectory or four simultaneous sensors are not independent trials.
++
++A failure during initialization raises an exception. A recorded solver failure or limit stop retains the observed prefix and produces a nonzero exit after reporting. If any trial folder is missing, investigate before aggregation. Do not present incomplete campaigns as complete studies.
+diff --git a/scripts/MPC/phase_control.py b/scripts/MPC/phase_control.py
+index c83f450..ae085cd 100644
+--- a/scripts/MPC/phase_control.py
++++ b/scripts/MPC/phase_control.py
+@@ -44,6 +44,8 @@ class Model:
+     """Reduced axial plant with physical q,v and moving-centre angular history."""
+ 
+     def __init__(self, sim, order=26, substeps=2):
++        if not sim.regeneration:
++            raise ValueError("Regeneration ablation is open-loop only")
+         b, f = sim.plant, sim.force
+         self.b, self.sim = b, sim
+         if sim.events < 40 or f.EDGE_FORCE_WHEN_ZERO_CHIP:
+@@ -81,9 +83,7 @@ class Model:
+             max(b.omega_vec[s]) * sim.pitch / (2 * np.pi * b.omega_min),
+         )
+         if not np.isfinite(self.delay_error) or self.delay_error > 0.015:
+-            raise ValueError(
+-                "Refine prediction substeps or Chebyshev order for retained bandwidth"
+-            )
++            raise ValueError("Refine prediction substeps or Chebyshev order for retained bandwidth")
+         self.shift = np.asarray(transport(order, 1 / (sim.events * substeps)))
+         self.transition = self._transition(self.h)
+         self.tail_transition = (
+@@ -144,9 +144,7 @@ class Model:
+             x = x + step * (k1 + 2 * k2 + 2 * k3 + k4) / 6
+             hist = E @ ca.vertcat(hist, wc, ca.dot(end, x[:3]) - wc)
+             outputs.append(self.observe(x))
+-        return ca.Function(
+-            "transition", [X, U, G, d], [ca.vertcat(x, hist), ca.horzcat(*outputs)]
+-        )
++        return ca.Function("transition", [X, U, G, d], [ca.vertcat(x, hist), ca.horzcat(*outputs)])
+ 
+     def F(self, x, u, g, d):
+         return self.transition(x, u, g, d)[0]
+@@ -225,9 +223,7 @@ class Estimator:
+ 
+     def __init__(self, m, first, n=8):
+         if n < 1 or first.theta != 0 or first.reason is not None:
+-            raise ValueError(
+-                "Estimator requires a fresh full initial sample and positive horizon"
+-            )
++            raise ValueError("Estimator requires a fresh full initial sample and positive horizon")
+         if np.asarray(first.y).shape != (8,) or not np.isfinite(first.y).all():
+             raise ValueError("Expected eight finite sensor channels")
+         self.m, self.n = m, n
+@@ -312,6 +308,7 @@ class Estimator:
+             self.o.set_value(p, v)
+         self.o.set_initial(self.Z, 0)
+         sol, elapsed = solve(self.o)
++        self.objective = float(sol.value(self.o.f))
+         D = np.asarray(sol.value(self.D)).reshape(3, self.n)
+         self.o.set_initial(self.D, np.c_[D[:, 1:], D[:, -1]])
+         self.current = np.asarray(sol.value(self.out)).reshape(-1)
+@@ -364,6 +361,8 @@ class Controller:
+             tail = terminal and i == n - 1
+             transition = m.tail_transition if tail else m.transition
+             x, y = transition(x, u, g, ca.DM.zeros(3))
++            if i == 0:
++                self.predicted = y[:, -1]
+             z = y[:4, :] / b.w_limit
+             o.subject_to(ca.vec(ca.vertcat(z, -z)) <= 0.8 + self.slack[i])
+             # Uniform phase-weighted mean over prediction substep endpoints.
+@@ -417,6 +416,11 @@ class Controller:
+         self.o.set_initial(self.moves, np.array(moves).T)
+         self.o.set_initial(self.slack, np.array(slacks)[None, :])
+         sol, t = solve(self.o)
++        self.diagnostics = np.r_[
++            float(sol.value(self.o.f)),
++            np.max(sol.value(self.slack)),
++            np.asarray(sol.value(self.predicted)).ravel(),
++        ]
+         self.solution = np.asarray(sol.value(self.controls)).reshape(2, self.n)
+         u = np.asarray(sol.value(self.first)).ravel()
+         # Numerical tolerance only: verify actual command after clipping.
+diff --git a/scripts/MPC/phase_report.py b/scripts/MPC/phase_report.py
+new file mode 100644
+index 0000000..02530ea
+--- /dev/null
++++ b/scripts/MPC/phase_report.py
+@@ -0,0 +1,509 @@
++"""Render saved encoder studies, or reduce independent phase-aligned trials."""
++
++import argparse
++import json
++from pathlib import Path
++
++import matplotlib
++
++matplotlib.use("Agg")
++import matplotlib.pyplot as plt
++import numpy as np
++from scipy.signal import periodogram
++
++
++def read(path):
++    report = json.loads((path / "summary.json").read_text())
++    runs = {}
++    for name in ("open", "closed"):
++        if name not in report:
++            continue
++        with np.load(path / (name + ".npz"), allow_pickle=False) as archive:
++            r = {**report[name], **dict(archive)}
++        a, b = r["nodes"], r["intervals"]
++        if a.shape != (len(b) + 1, 19) or b.shape[1] != 11:
++            raise ValueError("Expected V2 nodes and interval schema")
++        if not np.isfinite(a).all() or not np.isfinite(b[:, [0, 1, 2, 3, 4, 5, 7, 8, 9, 10]]).all():
++            raise ValueError("Invalid plant record")
++        if not np.all(np.diff(a[:, :2], axis=0) > 0) or np.any(b[:, 7:] < 0):
++            raise ValueError("Invalid quadrature or chronology")
++        if "estimates" not in r:
++            if name == "closed":
++                raise ValueError("Missing V2 estimates")
++            r["estimates"] = np.full((len(a), 9), np.nan)
++        if r["estimates"].shape != (len(a), 9):
++            raise ValueError("Misaligned estimates")
++        runs[name] = r
++    if not runs:
++        raise ValueError("No saved trials")
++    return report, runs
++
++
++def save(fig, path):
++    fig.savefig(path, dpi=155, bbox_inches="tight")
++    plt.close(fig)
++
++
++def panels(title, labels):
++    fig, axes = plt.subplots(
++        len(labels), 1, figsize=(10, 2 * len(labels) + 0.6), sharex=True, layout="constrained"
++    )
++    fig.suptitle(title)
++    for ax, label in zip(axes, labels):
++        ax.set_ylabel(label)
++        ax.grid(alpha=0.2)
++    axes[-1].set_xlabel("Spindle phase [rad]")
++    return fig, axes
++
++
++def full_steps(a, h):
++    matches = np.isclose(a[:, 0], np.arange(len(a)) * h, rtol=0, atol=1e-9)
++    if not matches[:-1].all() or (not matches[-1] and not 0 < a[-1, 0] - a[-2, 0] < h):
++        raise ValueError("Nonuniform encoder grid")
++    return len(a) - 1 - int(not matches[-1])
++
++
++def diagnostics(path, name, r, events):
++    a, b = r["nodes"], r["intervals"]
++    if not len(b):
++        print(name, "no completed intervals", r["status"])
++        return
++    t = a[:, 0]
++    title = f"{name} | {r['status']} | regeneration {r.get('regeneration',True)}"
++    pitch = 2 * np.pi / r.get("teeth", 4)
++    n = full_steps(a, pitch / events)
++    fig, ax = panels(
++        title,
++        ["Phase RMS [µm]", "Pitch difference\nRMS [µm]", "Feed travel [mm]", "Swept volume [mm³]"],
++    )
++    end = np.arange(events, n + 1, events)
++    if len(end):
++
++        def window(x):
++            return x[: end[-1]].reshape(-1, events).sum(axis=1)
++
++        ax[0].plot(t[end], 1e6 * np.sqrt(window(b[:, 9]) / pitch), ".-")
++        # One pitch apart at identical tooth phase, using right endpoint samples.
++        z = a[events + 1 : n + 1, 3:7] - a[1 : n + 1 - events, 3:7]
++        if len(end) > 1:
++            rms = np.sqrt(np.mean(z[: end[-1] - events].reshape(-1, events, 4) ** 2, axis=(1, 2)))
++            ax[1].plot(t[end[1:]], 1e6 * rms, ".-")
++    for i in range(2):
++        if len(end) <= i:
++            ax[i].text(
++                0.5, 0.5, "Insufficient complete pitches", transform=ax[i].transAxes, ha="center"
++            )
++    travel = 1000 * (a[0, 2] - a[:, 2])
++    ax[2].plot(t, travel)
++    ax[3].plot(t, np.r_[0, np.cumsum(np.diff(travel) * b[:, 1] * r["ae"])])
++    save(fig, path / f"{name}_growth.png")
++    if n >= 8 * events:
++        # Exclude startup tooth and incomplete terminal pitch.
++        w = a[events : end[-1], 3:7] * 1e6
++        order, power = periodogram(
++            w, fs=events * r.get("teeth", 4), window="hann", axis=0, scaling="density"
++        )
++        fig, axes = plt.subplots(2, 2, figsize=(10, 6), layout="constrained")
++        for j, ax in enumerate(axes.flat):
++            ax.plot(order[1:], power[1:, j])
++            ax.axvline(r.get("teeth", 4), ls="--", color="grey", label="Tooth passing")
++            ax.set(xlabel="Cycles / spindle revolution", ylabel=f"S{j+1}  µm² / order")
++        axes[0, 0].legend()
++        fig.suptitle(title + " | Hann order spectrum")
++        save(fig, path / f"{name}_orders.png")
++    if "cutting" in r:
++        c = r["cutting"]
++        z = r["teeth"]
++        if c.shape != (len(b), 5 + 3 * z) or not np.isfinite(c).all():
++            raise ValueError("Invalid force record")
++        fig, ax = panels(
++            title + " | encoder samples",
++            [
++                "Force [N]",
++                "Delay [ms]",
++                "w − delayed w\n[µm]",
++                "Engaged inserts",
++                "Raw chip [mm]",
++                "Effective chip [mm]",
++            ],
++        )
++        for j, label in enumerate("xyz"):
++            ax[0].plot(t[:-1], c[:, j], label=label)
++        ax[0].legend(ncol=3)
++        ax[1].plot(t[:-1], np.where(c[:, 3] > 0, 1000 * c[:, 3], np.nan))
++        ax[1].set_ylim(bottom=0)
++        if not np.any(c[:, 3] > 0):
++            ax[1].text(0.5, 0.5, "No active history", transform=ax[1].transAxes, ha="center")
++        ax[2].plot(t[:-1], c[:, 4] * 1000)
++        ax[3].plot(t[:-1], c[:, -z:].sum(1), ".")
++        for j in range(z):
++            for i in range(2):
++                ax[4 + i].plot(
++                    t[:-1],
++                    np.where(c[:, -z + j] > 0, c[:, 5 + i * z + j], np.nan),
++                    ".-",
++                    ms=2,
++                    label=f"T{j+1}",
++                )
++        ax[4].legend(ncol=z)
++        save(fig, path / f"{name}_cutting.png")
++    if name != "closed":
++        return
++    e = r["estimates"]
++    mask = e[:, 8] == 1
++    fig, ax = panels(
++        title,
++        ["w error [µm]", "v error [mm/s]", "Decision / budget", "Δ speed [rpm]", "Δ depth [mm]"],
++    )
++    for i, scale in enumerate((1e6, 1e3)):
++        j = 4 * i
++        for ref, label in [(3, "Against truth"), (11, "Against measurement")]:
++            err = e[:, j : j + 4] - a[:, ref + j : ref + j + 4]
++            ax[i].plot(
++                t, np.where(mask, np.sqrt(np.mean(err**2, axis=1)) * scale, np.nan), label=label
++            )
++        if mask.any():
++            ax[i].legend()
++        else:
++            ax[i].text(0.5, 0.5, "No completed MHE updates", transform=ax[i].transAxes, ha="center")
++    ax[2].plot(t[:-1], b[:, 5] / np.diff(a[:, 1]))
++    ax[2].axhline(1, color="k", ls="--")
++    delta = np.diff(np.vstack([r["initial"], b[:, :2]]), axis=0)
++    ax[3].plot(t[:-1], delta[:, 0] * 30 / np.pi)
++    ax[4].plot(t[:-1], delta[:, 1])
++    save(fig, path / "feedback.png")
++    if "decisions" in r:
++        d = r["decisions"]
++        if d.shape != (len(b), 11) or not np.isfinite(d[:, :10]).all():
++            raise ValueError("Invalid optimizer diagnostics")
++        fig, ax = panels(
++            title,
++            [
++                "NMPC cost",
++                "Max horizon slack",
++                "MHE cost",
++                "Prediction w\nRMSE [µm]",
++                "Prediction v\nRMSE [mm/s]",
++            ],
++        )
++        for j, col in enumerate([0, 1, 10]):
++            ax[j].plot(t[:-1], d[:, col])
++        # A safety stop inside a scheduled interval has no matching prediction.
++        upto = len(b) if r["status"] == "pass_complete" else n
++        for j, scale in enumerate([1e6, 1e3]):
++            i = 4 * j
++            err = d[:upto, 2 + i : 6 + i] - a[1 : upto + 1, 3 + i : 7 + i]
++            ax[j + 3].plot(t[1 : upto + 1], np.sqrt(np.mean(err**2, axis=1)) * scale)
++        save(fig, path / "optimizer.png")
++
++
++def render(path):
++    from .phase_study import figures
++
++    report, runs = read(path)
++    figures(runs, path)
++    for name, r in runs.items():
++        diagnostics(path, name, r, report["configuration"]["events"])
++        if "cutting" not in r:
++            print("Legacy data: no force or NLP traces for", name)
++    gallery(path)
++
++
++def gallery(path):
++    images = sorted(path.glob("*.png"))
++    page = path / "index.html"
++    links = "".join(
++        f'<p><a href="{f}">{f}</a></p>'
++        for f in ("summary.json", "ensemble.json", "trial_0000/index.html")
++        if (path / f).exists()
++    )
++    page.write_text(
++        '<meta charset="utf-8"><title>Phase study</title><main style="max-width:1100px;margin:auto;font:16px system-ui">'
++        + links
++        + "".join(
++            f'<h2>{p.stem}</h2><a href="{p.name}"><img width="100%" src="{p.name}"></a>'
++            for p in images
++        )
++        + "</main>"
++    )
++    print("Open", page.resolve().as_uri(), flush=True)
++
++
++class Moments:
++    """Independent trials along a common angular grid. Memory independent of trial count."""
++
++    def __init__(self, n, width):
++        self.count = np.zeros(n, dtype=int)
++        self.mean = np.zeros((n, width))
++        self.m2 = np.zeros_like(self.mean)
++
++    def add(self, x, where=None):
++        if not np.isfinite(x).all():
++            raise ValueError("Nonfinite ensemble sample")
++        i = slice(0, len(x)) if where is None else where
++        self.count[i] += 1
++        delta = x - self.mean[i]
++        self.mean[i] += delta / self.count[i, None]
++        self.m2[i] += delta * (x - self.mean[i])
++
++    def result(self):
++        n = self.count[:, None]
++        return (
++            np.where(n > 0, self.mean, np.nan),
++            np.sqrt(np.divide(self.m2, n - 1, out=np.full_like(self.mean, np.nan), where=n > 1)),
++            self.count,
++        )
++
++
++def scalar_stats(rows):
++    if not rows:
++        return {}
++    out = {}
++    for key in (
++        "w_rms_m",
++        "v_rms_m_s",
++        "phase_w_rms_m",
++        "phase_v_rms_m_s",
++        "peak_m",
++        "mean_mrr_mm3_s",
++        "nominal_volume_mm3",
++        "seconds",
++        "mhe_true_w_rmse_m",
++        "mhe_true_v_rmse_m_s",
++        "over_interval_fraction",
++        "speed_tv_rad_s",
++        "depth_tv_mm",
++    ):
++        x = [r[key] for r in rows if key in r]
++        if x:
++            out[key] = dict(
++                n=len(x),
++                mean=float(np.mean(x)),
++                sd=float(np.std(x, ddof=1)) if len(x) > 1 else None,
++            )
++    return out
++
++
++def band(ax, x, mean, sd, label):
++    line = ax.plot(x, mean, label=label)[0]
++    if np.any(sd > 0):
++        ax.fill_between(x, mean - sd, mean + sd, color=line.get_color(), alpha=0.18)
++
++
++def aggregate(path):
++    from collections import Counter
++
++    folders = sorted(p for p in path.glob("trial_*") if p.is_dir())
++    if not folders:
++        raise ValueError("Missing trial folders")
++    stats, records, ids, complete, paired = {}, {}, set(), {}, []
++    reference = None
++    endpoint = None
++    for folder in folders:
++        rep, runs = read(folder)
++        cfg = rep["configuration"]
++        common = {k: v for k, v in cfg.items() if k not in ("seed", "output", "replica")}
++        if reference is None:
++            reference = common
++            names = ("open", "closed") if cfg["loop"] == "paired" else (cfg["loop"],)
++            total = cfg["count"]
++            teeth = runs[names[0]]["teeth"]
++            h = 2 * np.pi / (teeth * cfg["events"])
++            for name in names:
++                stats[name] = {"sensors": Moments(total + 1, 8), "intervals": Moments(total, 5)}
++                if name == "closed":
++                    stats[name]["mhe"] = Moments(total + 1, 2)
++                complete[name] = []
++        if common != reference or set(names) != set(runs) or cfg["seed"] in ids:
++            raise ValueError("Mixed configurations, missing loop or duplicate seed")
++        ids.add(cfg["seed"])
++        if cfg["replica"] in records:
++            raise ValueError("Duplicate replica")
++        row = records[cfg["replica"]] = {"seed": cfg["seed"]}
++        good = {}
++        for name, r in runs.items():
++            a, b = r["nodes"], r["intervals"]
++            if r["teeth"] != teeth or len(b) > total:
++                raise ValueError("Inconsistent trial extent")
++            n = full_steps(a, h)
++            stats[name]["sensors"].add(a[: n + 1, 3:11])
++            if any(cfg["noise"]):
++                if "measured" not in stats[name]:
++                    stats[name]["measured"] = Moments(total + 1, 8)
++                stats[name]["measured"].add(a[: n + 1, 11:19])
++            x = b[:n]
++            stats[name]["intervals"].add(
++                np.column_stack(
++                    [
++                        x[:, 0] * 30 / np.pi,
++                        x[:, 1],
++                        x[:, 2],
++                        np.sqrt(x[:, 9] / h),
++                        np.sqrt(x[:, 10] / h),
++                    ]
++                )
++            )
++            if name == "closed":
++                e = r["estimates"]
++                i = np.flatnonzero(e[: n + 1, 8] == 1)
++                err = (e[i, :8] - a[i, 3:11]).reshape(-1, 2, 4)
++                stats[name]["mhe"].add(np.sqrt(np.mean(err**2, axis=2)), i)
++            row[name] = {
++                k: rep[name][k]
++                for k in ("status", "intervals", "phase_rad", "error", "failure_phase")
++            }
++            if r["status"] in ("budget", "pass_complete") and len(b):
++                if r["status"] == "budget" and n != total:
++                    raise ValueError("Short budget run")
++                if endpoint is None:
++                    endpoint = a[-1, 0]
++                if abs(a[-1, 0] - endpoint) > 1e-9:
++                    raise ValueError("Mixed completed supports")
++                metrics = rep[name].copy()
++                metrics["speed_tv_rad_s"], metrics["depth_tv_mm"] = metrics[
++                    "total_variation_rad_s_mm"
++                ]
++                complete[name].append(metrics)
++                good[name] = metrics
++        if len(good) == 2:
++            paired.append(
++                {
++                    k: v - good["open"][k]
++                    for k, v in good["closed"].items()
++                    if k in good["open"] and type(v) is float and type(good["open"][k]) is float
++                }
++            )
++    if set(records) != set(range(reference["replicas"])):
++        raise ValueError("Missing trial folders")
++    summary = {
++        "configuration": reference,
++        "trials": records,
++        "complete_phase_rad": endpoint,
++        "status_counts": {
++            k: dict(Counter(r[k]["status"] for r in records.values())) for k in names
++        },
++        "completed_only": {k: scalar_stats(v) for k, v in complete.items()},
++        "complete_pairs": len(paired),
++        "closed_minus_open": scalar_stats(paired),
++    }
++    (path / "ensemble.json").write_text(json.dumps(summary, indent=2, allow_nan=False))
++    phase = np.arange(total + 1) * h
++    for name, groups in stats.items():
++        arrays = {"phase_rad": phase}
++        for key, m in groups.items():
++            mean, sd, count = m.result()
++            for field, val in zip(("mean", "sd", "n"), (mean, sd, count)):
++                arrays[key + "_" + field] = val
++        np.savez_compressed(path / f"{name}_statistics.npz", **arrays)
++        title = f"{name} | available trials, mean ± sample SD"
++        for signal in ("sensors", "measured"):
++            if signal not in groups:
++                continue
++            fig, axes = plt.subplots(4, 2, figsize=(11, 9), sharex=True, layout="constrained")
++            fig.suptitle(
++                title + " | " + ("clean response" if signal == "sensors" else "measured response")
++            )
++            for j in range(8):
++                ax = axes[j % 4, j // 4]
++                scale = 1e6 if j < 4 else 1e3
++                band(
++                    ax,
++                    phase,
++                    arrays[signal + "_mean"][:, j] * scale,
++                    arrays[signal + "_sd"][:, j] * scale,
++                    name,
++                )
++                ax.set_ylabel(f"S{j%4+1} " + ("µm" if j < 4 else "mm/s"))
++            for ax in axes[-1]:
++                ax.set_xlabel("Spindle phase [rad]")
++            save(fig, path / f"{name}_ensemble_{signal}.png")
++        fig, axes = panels(
++            title,
++            [
++                "Speed [rpm]",
++                "Depth [mm]",
++                "Peak [µm]",
++                "Phase RMS [µm]",
++                "Phase RMS [mm/s]",
++                "Trial count",
++            ],
++        )
++        for j, scale in enumerate([1, 1, 1e6, 1e6, 1e3]):
++            mean = arrays["intervals_mean"][:, j] * scale
++            sd = arrays["intervals_sd"][:, j] * scale
++            axes[j].stairs(mean, phase, baseline=None)
++            if np.any(sd > 0):
++                axes[j].stairs(mean+sd, phase, baseline=mean-sd, fill=True, alpha=.18, color="C0")
++        axes[-1].step(phase, arrays["sensors_n"], where="post", label="Sensors")
++        axes[-1].stairs(arrays["intervals_n"], phase, baseline=None, label="Full intervals", ls="--")
++        axes[-1].set_ylim(0,len(records)+0.5)
++        axes[-1].yaxis.get_major_locator().set_params(integer=True)
++        axes[-1].legend()
++        save(fig, path / f"{name}_ensemble_response.png")
++        if name == "closed":
++            fig, axes = panels(title, ["MHE w RMSE [µm]", "MHE v RMSE [mm/s]", "MHE count"])
++            for j, scale in enumerate([1e6, 1e3]):
++                band(
++                    axes[j],
++                    phase,
++                    arrays["mhe_mean"][:, j] * scale,
++                    arrays["mhe_sd"][:, j] * scale,
++                    name,
++                )
++            axes[-1].step(phase, arrays["mhe_n"], where="post")
++            axes[-1].set_ylim(0,len(records)+0.5)
++            axes[-1].yaxis.get_major_locator().set_params(integer=True)
++            save(fig, path / "ensemble_mhe.png")
++    gallery(path)
++
++
++def compare_regeneration(path, baseline):
++    """Compare two open-loop trials with only the regenerative term switched."""
++    rep, on = read(path)
++    ref, off = read(baseline)
++    a, b = on["open"], off["open"]
++
++    def design(d):
++        return {
++            k: v for k, v in d["configuration"].items() if k not in ("output", "no_regeneration")
++        }
++
++    if not a["regeneration"] or b["regeneration"] or design(rep) != design(ref):
++        raise ValueError("Expected matched open-loop feedback-on and feedback-off records")
++    events = rep["configuration"]["events"]
++    h = 2 * np.pi / (events * a["teeth"])
++    n = min(full_steps(r["nodes"], h) for r in (a, b))
++    if n < events:
++        raise ValueError("Need at least one shared complete pitch")
++    np.testing.assert_allclose(a["intervals"][:n, :2], b["intervals"][:n, :2])
++    fig, ax = panels(
++        "Open loop | common complete intervals",
++        ["S1 w [µm]", "Interval peak [µm]", "Pitch RMS [µm]", "Axial load [N]"],
++    )
++    for r, label in [(a, "Regeneration on"), (b, "Regeneration off")]:
++        t = r["nodes"][: n + 1, 0]
++        ax[0].plot(t, r["nodes"][: n + 1, 3] * 1e6, label=label)
++        ax[1].stairs(r["intervals"][:n, 2] * 1e6, t, baseline=None)
++        stop = n // events * events
++        energy = r["intervals"][:stop, 9].reshape(-1, events).sum(1)
++        ax[2].plot(t[events::events], 1e6 * np.sqrt(energy / (events * h)), ".-")
++        ax[3].plot(t[:-1], r["cutting"][:n, 2])
++    ax[0].legend()
++    save(fig, path / "regeneration_comparison.png")
++    gallery(path)
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("folder", type=Path)
++    parser.add_argument(
++        "--baseline", type=Path, help="Matching open loop with regeneration disabled"
++    )
++    args = parser.parse_args()
++    path = args.folder.resolve()
++    if args.baseline:
++        compare_regeneration(path, args.baseline)
++    elif (path / "summary.json").exists():
++        render(path)
++    else:
++        aggregate(path)
+diff --git a/scripts/MPC/phase_study.py b/scripts/MPC/phase_study.py
+index 529f081..d7ebf2f 100644
+--- a/scripts/MPC/phase_study.py
++++ b/scripts/MPC/phase_study.py
+@@ -28,7 +28,16 @@ class StudyPlant(PhaseSimulator):
+ 
+ def run(cfg, closed):
+     rough = cfg.mode == "roughing"
++    initial_sd = getattr(cfg, "initial_std", (0.0, 0.0))
++    scales = np.r_[initial_sd, cfg.disturbance, cfg.noise]
++    if not np.all(np.isfinite(scales) & (scales >= 0)):
++        raise ValueError("Invalid standard deviation")
++    regen = not getattr(cfg, "no_regeneration", False)
++    if closed and not regen:
++        raise ValueError("Use regeneration for closed-loop runs")
+     b = PlatePlant(
++        initial_eta_std=initial_sd[0],
++        initial_etad_std=initial_sd[1],
+         sensor_points=np.reshape(cfg.points, (4, 2)),
+         randomize_y0=False,
+         control_ap=rough,
+@@ -36,7 +45,7 @@ def run(cfg, closed):
+         randomize_ap=False,
+         dynamics_uncertainty_std=cfg.disturbance,
+     )
+-    s = StudyPlant(b, steps=cfg.steps, events=cfg.events, noise=cfg.noise)
++    s = StudyPlant(b, steps=cfg.steps, events=cfg.events, noise=cfg.noise, regeneration=regen)
+     y = s.reset(cfg.seed, y_cutter=cfg.line)
+     u = np.array([cfg.rpm * np.pi / 30, cfg.depth])
+     if not (b.omega_min <= u[0] <= b.omega_max and max(0.01, b.ap_min) <= u[1] <= b.ap_max):
+@@ -55,6 +64,7 @@ def run(cfg, closed):
+         )
+         x = mhe.current
+     samples, intervals, estimates = [], [], []
++    cutting, decisions = [], []
+     failed_decision_s = None
+     failure_phase = None
+     status = "budget"
+@@ -104,10 +114,22 @@ def run(cfg, closed):
+             failure_phase = s.theta
+             break
+         np.testing.assert_allclose(y.applied, u, rtol=1e-10, atol=1e-12)
++        f = s.event_force
++        cutting.append(
++            np.r_[
++                f.F_total_N, f.tau, -f.delta_rel_mm[2], f.chip_raw_mm, f.chip_eff_mm, f.engagement
++            ]
++        )
++        if closed:
++            decisions.append(np.r_[mpc.diagnostics, mhe.objective if te else np.nan])
+         intervals.append(
+             [*y.applied, y.peak_m, tm, te, elapsed, residual, *s.energy, *s.phase_energy]
+         )
+     return dict(
++        teeth=int(b.N),
++        regeneration=regen,
++        cutting=np.array(cutting).reshape(-1, 5 + 3 * b.N),
++        decisions=np.array(decisions).reshape(-1, 11),
+         nodes=np.array(samples),
+         intervals=np.array(intervals).reshape(-1, 11),
+         estimates=np.array(estimates),
+@@ -124,9 +146,12 @@ def run(cfg, closed):
+     )
+ 
+ 
++ARRAYS = ("nodes", "intervals", "estimates", "cutting", "decisions")
++
++
+ def summary(r):
+     a, b = r["nodes"], r["intervals"]
+-    out = {k: v for k, v in r.items() if k not in ("nodes", "intervals", "estimates")}
++    out = {k: v for k, v in r.items() if k not in ARRAYS}
+     out.update(intervals=len(b), seconds=float(a[-1, 1]), phase_rad=float(a[-1, 0]))
+     if not len(b):
+         return out
+@@ -177,7 +202,9 @@ def figures(runs, path):
+         ax.set_xlabel("Spindle phase [rad]")
+     fig.savefig(path / "sensors.png", dpi=160)
+     plt.close(fig)
+-    fig, axes = plt.subplots(3, 2, figsize=(12, 8), sharex=True, layout="constrained")
++    fig, axes = plt.subplots(
++        3 if "closed" in runs else 2, 2, figsize=(12, 8), sharex=True, layout="constrained"
++    )
+     for name, r in runs.items():
+         a, b = r["nodes"], r["intervals"]
+         if not len(b):
+@@ -191,12 +218,11 @@ def figures(runs, path):
+         if r["modes"]:
+             axes[2, 0].plot(t[:-1], b[:, 6] * 1e6)
+             for j, label in [(3, "NMPC"), (4, "MHE"), (5, "Decision")]:
+-                axes[2, 1].plot(
+-                    t[:-1], np.where(b[:, j] > 0, b[:, j] * 1000, np.nan), label=label
+-                )
++                axes[2, 1].plot(t[:-1], np.where(b[:, j] > 0, b[:, j] * 1000, np.nan), label=label)
+             axes[2, 1].legend()
+     axes[1, 0].axhline(1, ls="--", color="k")
+-    axes[0, 0].legend()
++    if axes[0, 0].has_data():
++        axes[0, 0].legend()
+     for ax, label in zip(
+         axes.flat,
+         [
+@@ -211,9 +237,12 @@ def figures(runs, path):
+         ax.set_ylabel(label)
+     for ax in axes[-1]:
+         ax.set_xlabel("Spindle phase [rad]")
++    fig.suptitle(" | ".join(f"{name}: {r['status']}" for name, r in runs.items()))
+     fig.savefig(path / "operation.png", dpi=160)
+     plt.close(fig)
+ 
++    if "closed" not in runs:
++        return
+     r = runs["closed"]
+     a, e = r["nodes"], r["estimates"]
+     mask = e[:, 8] > 0
+@@ -232,6 +261,14 @@ def figures(runs, path):
+     plt.close(fig)
+ 
+ 
++def trial_seed(root, index):
++    """Stable when extending a campaign. Replica zero replays the single trial."""
++    if index == 0:
++        return root
++    stream = np.random.SeedSequence(root, spawn_key=(index,))
++    return int.from_bytes(stream.generate_state(4).astype("<u4").tobytes(), "little")
++
++
+ def main():
+     p = argparse.ArgumentParser()
+     p.add_argument("mode", choices=["roughing", "finishing"])
+@@ -253,37 +290,60 @@ def main():
+     ).items():
+         p.add_argument("--" + key, type=type(default), default=default)
+     p.add_argument("--noise", type=float, nargs=2, default=[0.0, 0.0])
++    p.add_argument("--loop", choices=["open", "closed", "paired"], default="paired")
++    p.add_argument("--initial-std", type=float, nargs=2, default=[0.0, 0.0])
++    p.add_argument("--no-regeneration", action="store_true", help="Open-loop ablation only")
++    p.add_argument("--replicas", type=int, default=1)
+     cfg = p.parse_args()
+-    if (
+-        min(cfg.count, cfg.horizon, cfg.block, cfg.estimation_horizon, cfg.prediction_substeps)
+-        < 1
+-    ):
++    if cfg.no_regeneration and cfg.loop != "open":
++        p.error("--no-regeneration requires --loop open")
++    if cfg.replicas < 1 or cfg.seed < 0:
++        p.error("Use a nonnegative seed and positive replica count")
++    if cfg.replicas > 1 and not any([*cfg.noise, *cfg.initial_std, cfg.disturbance]):
++        p.error("Monte Carlo requires a nonzero uncertainty source")
++    if min(cfg.count, cfg.horizon, cfg.block, cfg.estimation_horizon, cfg.prediction_substeps) < 1:
+         p.error("Positive count and horizon required")
+-    path = cfg.output
++    from .phase_report import render
++
++    path = cfg.output.resolve()
+     path.mkdir(parents=True, exist_ok=False)
+-    runs = {}
+-    report = {"configuration": vars(cfg)}
+-    for name in ("open", "closed"):
+-        r = runs[name] = run(cfg, name == "closed")
+-        np.savez_compressed(
+-            path / (name + ".npz"),
+-            nodes=r["nodes"],
+-            intervals=r["intervals"],
+-            estimates=r["estimates"],
+-        )
+-        report[name] = summary(r)
+-        (path / "summary.json").write_text(
+-            json.dumps(report, indent=2, default=str, allow_nan=False)
+-        )
+-    valid = all(r["status"] in ("budget", "pass_complete") for r in runs.values())
+-    same_support = np.isclose(
+-        runs["open"]["nodes"][-1, 0], runs["closed"]["nodes"][-1, 0], rtol=0, atol=1e-9
+-    )
+-    report["comparable_complete_phase_support"] = bool(valid and same_support)
+-    (path / "summary.json").write_text(json.dumps(report, indent=2, default=str, allow_nan=False))
+-    figures(runs, path)
++    print("Results directory", path, flush=True)
++    valid = True
++    for i in range(cfg.replicas):
++        trial = argparse.Namespace(**vars(cfg))
++        trial.root_seed, trial.replica = cfg.seed, i
++        trial.seed = trial_seed(cfg.seed, i)
++        if cfg.replicas > 1:
++            trial.output = path / f"trial_{i:04d}"
++            trial.output.mkdir()
++        print("Trial", i, "seed", trial.seed, flush=True)
++        report = {"configuration": vars(trial)}
++        names = ("open", "closed") if cfg.loop == "paired" else (cfg.loop,)
++        for name in names:
++            folder = trial.output
++            print("Running", name, folder.resolve(), flush=True)
++            r = run(trial, name == "closed")
++            np.savez_compressed(folder / (name + ".npz"), **{k: r[k] for k in ARRAYS})
++            report[name] = summary(r)
++            valid &= r["status"] in ("budget", "pass_complete")
++            if "open" in report and "closed" in report:
++                a, b = report["open"], report["closed"]
++                report["comparable_complete_phase_support"] = bool(
++                    all(z["status"] in ("budget", "pass_complete") for z in (a, b))
++                    and np.isclose(a["phase_rad"], b["phase_rad"], rtol=0, atol=1e-9)
++                )
++            (folder / "summary.json").write_text(
++                json.dumps(report, indent=2, default=str, allow_nan=False)
++            )
++            print(name, r["status"], r["error"] or "", flush=True)
++            if i == 0:
++                render(folder)
++    if cfg.replicas > 1:
++        from .phase_report import aggregate
++
++        aggregate(path)
+     if not valid:
+-        raise SystemExit("Incomplete run: inspect summary.json")
++        raise SystemExit("Incomplete trial(s): inspect saved summaries")
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/tests/test_phase_report.py b/tests/test_phase_report.py
+new file mode 100644
+index 0000000..e2139b2
+--- /dev/null
++++ b/tests/test_phase_report.py
+@@ -0,0 +1,71 @@
++import unittest
++from types import SimpleNamespace
++import numpy as np
++from scripts.MPC.phase_report import Moments, full_steps, scalar_stats
++from scripts.MPC.phase_study import run, trial_seed
++
++
++class PhaseReport(unittest.TestCase):
++    def test_phase_support(self):
++        self.assertEqual(full_steps(np.array([[0], [0.2], [0.3]]), 0.2), 1)
++        with self.assertRaises(ValueError):
++            full_steps(np.array([[0], [0.19], [0.4]]), 0.2)
++
++    def test_statistics(self):
++        a = Moments(4, 1)
++        a.add(np.array([[1.0], [3.0], [8.0]]))
++        a.add(np.array([[5.0], [3.0]]))
++        m, s, n = a.result()
++        np.testing.assert_equal(n, [2, 2, 1, 0])
++        np.testing.assert_equal(m[:, 0], [3.0, 3.0, 8.0, np.nan])
++        np.testing.assert_allclose(s[:, 0], [np.sqrt(8), 0, np.nan, np.nan])
++        self.assertIsNone(scalar_stats([dict(peak_m=1.0)])["peak_m"]["sd"])
++        with self.assertRaises(ValueError):
++            a.add(np.array([[np.nan]]))
++
++    def test_noise_sources(self):
++        cfg = SimpleNamespace(
++            mode="finishing",
++            points=[0.83, 0.2, 0.83, 0.83, 0.42, 0.2, 0.42, 0.83],
++            depth=0.1,
++            rpm=2000.0,
++            line=0.2,
++            count=4,
++            steps=400,
++            events=40,
++            disturbance=0.01,
++            noise=[1e-7, 1e-5],
++            seed=trial_seed(42, 1),
++            initial_std=[1e-8, 1e-6],
++        )
++        first = run(cfg, False)["nodes"]
++        cfg.noise = [0.0, 0.0]
++        clean = run(cfg, False)["nodes"]
++        np.testing.assert_equal(first[:, :11], clean[:, :11])
++        self.assertFalse(np.array_equal(first[:, 11:], clean[:, 11:]))
++        cfg.seed = trial_seed(42, 2)
++        self.assertFalse(np.array_equal(run(cfg, False)["nodes"][0, 3:11], clean[0, 3:11]))
++
++    def test_regeneration(self):
++        cfg = SimpleNamespace(
++            mode="roughing",
++            points=[0.83, 0.2, 0.83, 0.83, 0.42, 0.2, 0.42, 0.83],
++            depth=0.1,
++            rpm=2000.0,
++            line=0.2,
++            count=44,
++            steps=400,
++            events=40,
++            disturbance=0.0,
++            noise=[0.0, 0.0],
++            seed=42,
++        )
++        on = run(cfg, False)
++        cfg.no_regeneration = True
++        off = run(cfg, False)
++        np.testing.assert_equal(on["nodes"][:41], off["nodes"][:41])
++        np.testing.assert_equal(off["cutting"][:, 3:5], 0.0)
++        np.testing.assert_allclose(on["cutting"][40:, 3], 60 / (4 * cfg.rpm))
++        self.assertGreater(np.max(np.abs(on["cutting"][40:, 4])), 0)
++        with self.assertRaises(ValueError):
++            run(cfg, True)

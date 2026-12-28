@@ -8,7 +8,7 @@ from time import perf_counter
 import numpy as np
 from custom_rl.plants.plate import PlatePlant
 from custom_rl.plants.phase_simulator import PhaseSimulator
-from .phase_control import Model, Estimator, Controller
+from .phase_control import Model, Estimator, Controller, EconomicSettings
 
 
 class StudyPlant(PhaseSimulator):
@@ -26,9 +26,25 @@ class StudyPlant(PhaseSimulator):
         self.phase_energy += (self.theta - phase) * mean
 
 
+def settings_from_config(cfg):
+    return EconomicSettings.for_mode(
+        cfg.mode == "roughing",
+        **{k: getattr(cfg, k, None) for k in EconomicSettings.__dataclass_fields__},
+    )
+
+
 def run(cfg, closed):
     rough = cfg.mode == "roughing"
+    initial_sd = getattr(cfg, "initial_std", (0.0, 0.0))
+    scales = np.r_[initial_sd, cfg.disturbance, cfg.noise]
+    if not np.all(np.isfinite(scales) & (scales >= 0)):
+        raise ValueError("Invalid standard deviation")
+    regen = not getattr(cfg, "no_regeneration", False)
+    if closed and not regen:
+        raise ValueError("Use regeneration for closed-loop runs")
     b = PlatePlant(
+        initial_eta_std=initial_sd[0],
+        initial_etad_std=initial_sd[1],
         sensor_points=np.reshape(cfg.points, (4, 2)),
         randomize_y0=False,
         control_ap=rough,
@@ -36,12 +52,16 @@ def run(cfg, closed):
         randomize_ap=False,
         dynamics_uncertainty_std=cfg.disturbance,
     )
-    s = StudyPlant(b, steps=cfg.steps, events=cfg.events, noise=cfg.noise)
+    s = StudyPlant(b, steps=cfg.steps, events=cfg.events, noise=cfg.noise, regeneration=regen)
     y = s.reset(cfg.seed, y_cutter=cfg.line)
     u = np.array([cfg.rpm * np.pi / 30, cfg.depth])
-    if not (b.omega_min <= u[0] <= b.omega_max and max(0.01, b.ap_min) <= u[1] <= b.ap_max):
+    if not (b.omega_min <= u[0] <= b.omega_max and 0 < u[1] and b.ap_min <= u[1] <= b.ap_max):
         raise ValueError("Invalid starting command")
     initial = u.copy()
+    settings = settings_from_config(cfg)
+    depth_range = settings.bounds(b, cfg.depth)
+    if closed and not depth_range[0] <= cfg.depth <= depth_range[1]:
+        raise ValueError("Start roughing within --min-depth and --max-depth")
     m = None
     if closed and not y.reason:
         m = Model(s, substeps=getattr(cfg, "prediction_substeps", 2))
@@ -52,9 +72,11 @@ def run(cfg, closed):
             min(cfg.horizon, m.last + 1),
             getattr(cfg, "block", 1),
             cfg.horizon >= m.last + 1,
+            settings,
         )
         x = mhe.current
     samples, intervals, estimates = [], [], []
+    cutting, decisions, economics = [], [], []
     failed_decision_s = None
     failure_phase = None
     status = "budget"
@@ -85,7 +107,7 @@ def run(cfg, closed):
                 n = min(cfg.horizon, remaining)
                 terminal = remaining <= cfg.horizon
                 if n != mpc.n or terminal != mpc.terminal:
-                    mpc = Controller(m, mpc.prev, n, getattr(cfg, "block", 1), terminal)
+                    mpc = Controller(m, mpc.prev, n, getattr(cfg, "block", 1), terminal, settings)
                 u, tm = mpc.command(k, x)
             except (RuntimeError, FloatingPointError) as exc:
                 failed_decision_s = perf_counter() - t0
@@ -104,10 +126,27 @@ def run(cfg, closed):
             failure_phase = s.theta
             break
         np.testing.assert_allclose(y.applied, u, rtol=1e-10, atol=1e-12)
+        f = s.event_force
+        cutting.append(
+            np.r_[
+                f.F_total_N, f.tau, -f.delta_rel_mm[2], f.chip_raw_mm, f.chip_eff_mm, f.engagement
+            ]
+        )
+        if closed:
+            decisions.append(np.r_[mpc.diagnostics, mhe.objective if te else np.nan])
+            economics.append(mpc.economics.copy())
         intervals.append(
             [*y.applied, y.peak_m, tm, te, elapsed, residual, *s.energy, *s.phase_energy]
         )
     return dict(
+        economic_settings=vars(settings) if closed else None,
+        productive_depth_floor_mm=depth_range[0],
+        productive_depth_cap_mm=depth_range[1],
+        teeth=int(b.N),
+        regeneration=regen,
+        cutting=np.array(cutting).reshape(-1, 5 + 3 * b.N),
+        decisions=np.array(decisions).reshape(-1, 11),
+        economics=np.array(economics).reshape(-1, 6),
         nodes=np.array(samples),
         intervals=np.array(intervals).reshape(-1, 11),
         estimates=np.array(estimates),
@@ -124,9 +163,12 @@ def run(cfg, closed):
     )
 
 
+ARRAYS = ("nodes", "intervals", "estimates", "cutting", "decisions", "economics")
+
+
 def summary(r):
     a, b = r["nodes"], r["intervals"]
-    out = {k: v for k, v in r.items() if k not in ("nodes", "intervals", "estimates")}
+    out = {k: v for k, v in r.items() if k not in ARRAYS}
     out.update(intervals=len(b), seconds=float(a[-1, 1]), phase_rad=float(a[-1, 0]))
     if not len(b):
         return out
@@ -143,6 +185,16 @@ def summary(r):
     out["peak_m"] = float(max(b[:, 2].max(), np.max(abs(a[0, 3:7]))))
     out["nominal_volume_mm3"] = float(-1000 * r["ae"] * (np.diff(a[:, 2]) @ b[:, 1]))
     out["mean_mrr_mm3_s"] = out["nominal_volume_mm3"] / dt.sum()
+    travel_mm = -1000 * np.diff(a[:, 2])
+    if travel_mm.sum() > 0:
+        out["travel_weighted_depth_mm"] = float(travel_mm @ b[:, 1] / travel_mm.sum())
+    floor = r.get("productive_depth_floor_mm")
+    if floor is not None:
+        out["min_applied_depth_mm"] = float(b[:, 1].min())
+        out["nominal_depth_floor_met"] = bool(np.all(b[:, 1] >= floor - 1e-9))
+        out["nominal_productive_pass_complete"] = bool(
+            r["status"] == "pass_complete" and out["nominal_depth_floor_met"]
+        )
     out["total_variation_rad_s_mm"] = (
         np.abs(np.diff(np.vstack([r["initial"], b[:, :2]]), axis=0)).sum(0).tolist()
     )
@@ -177,7 +229,9 @@ def figures(runs, path):
         ax.set_xlabel("Spindle phase [rad]")
     fig.savefig(path / "sensors.png", dpi=160)
     plt.close(fig)
-    fig, axes = plt.subplots(3, 2, figsize=(12, 8), sharex=True, layout="constrained")
+    fig, axes = plt.subplots(
+        3 if "closed" in runs else 2, 2, figsize=(12, 8), sharex=True, layout="constrained"
+    )
     for name, r in runs.items():
         a, b = r["nodes"], r["intervals"]
         if not len(b):
@@ -191,12 +245,11 @@ def figures(runs, path):
         if r["modes"]:
             axes[2, 0].plot(t[:-1], b[:, 6] * 1e6)
             for j, label in [(3, "NMPC"), (4, "MHE"), (5, "Decision")]:
-                axes[2, 1].plot(
-                    t[:-1], np.where(b[:, j] > 0, b[:, j] * 1000, np.nan), label=label
-                )
+                axes[2, 1].plot(t[:-1], np.where(b[:, j] > 0, b[:, j] * 1000, np.nan), label=label)
             axes[2, 1].legend()
     axes[1, 0].axhline(1, ls="--", color="k")
-    axes[0, 0].legend()
+    if axes[0, 0].has_data():
+        axes[0, 0].legend()
     for ax, label in zip(
         axes.flat,
         [
@@ -211,9 +264,12 @@ def figures(runs, path):
         ax.set_ylabel(label)
     for ax in axes[-1]:
         ax.set_xlabel("Spindle phase [rad]")
+    fig.suptitle(" | ".join(f"{name}: {r['status']}" for name, r in runs.items()))
     fig.savefig(path / "operation.png", dpi=160)
     plt.close(fig)
 
+    if "closed" not in runs:
+        return
     r = runs["closed"]
     a, e = r["nodes"], r["estimates"]
     mask = e[:, 8] > 0
@@ -230,6 +286,14 @@ def figures(runs, path):
         ax.set_xlabel("Spindle phase [rad]")
     fig.savefig(path / "estimation.png", dpi=160)
     plt.close(fig)
+
+
+def trial_seed(root, index):
+    """Stable when extending a campaign. Replica zero replays the single trial."""
+    if index == 0:
+        return root
+    stream = np.random.SeedSequence(root, spawn_key=(index,))
+    return int.from_bytes(stream.generate_state(4).astype("<u4").tobytes(), "little")
 
 
 def main():
@@ -253,37 +317,73 @@ def main():
     ).items():
         p.add_argument("--" + key, type=type(default), default=default)
     p.add_argument("--noise", type=float, nargs=2, default=[0.0, 0.0])
+    p.add_argument("--loop", choices=["open", "closed", "paired"], default="paired")
+    p.add_argument("--initial-std", type=float, nargs=2, default=[0.0, 0.0])
+    p.add_argument("--no-regeneration", action="store_true", help="Open-loop ablation only")
+    p.add_argument("--replicas", type=int, default=1)
+    tunings = p.add_argument_group("Economic NMPC overrides (mode-specific defaults)")
+    for field in EconomicSettings.__dataclass_fields__:
+        tunings.add_argument("--" + field.replace("_", "-"), type=float, default=None)
     cfg = p.parse_args()
-    if (
-        min(cfg.count, cfg.horizon, cfg.block, cfg.estimation_horizon, cfg.prediction_substeps)
-        < 1
-    ):
+    if cfg.mode == "finishing" and (cfg.min_depth is not None or cfg.max_depth is not None):
+        p.error("Finishing depth is fixed by --depth")
+    try:
+        settings = settings_from_config(cfg)
+    except ValueError as exc:
+        p.error(str(exc))
+    if cfg.loop != "open" and cfg.mode == "roughing":
+        floor = settings.min_depth
+        if cfg.depth < floor or (cfg.max_depth is not None and cfg.depth > cfg.max_depth):
+            p.error("Initial depth must be within the roughing depth range")
+    if cfg.no_regeneration and cfg.loop != "open":
+        p.error("--no-regeneration requires --loop open")
+    if cfg.replicas < 1 or cfg.seed < 0:
+        p.error("Use a nonnegative seed and positive replica count")
+    if cfg.replicas > 1 and not any([*cfg.noise, *cfg.initial_std, cfg.disturbance]):
+        p.error("Monte Carlo requires a nonzero uncertainty source")
+    if min(cfg.count, cfg.horizon, cfg.block, cfg.estimation_horizon, cfg.prediction_substeps) < 1:
         p.error("Positive count and horizon required")
-    path = cfg.output
+    from .phase_report import render
+
+    path = cfg.output.resolve()
     path.mkdir(parents=True, exist_ok=False)
-    runs = {}
-    report = {"configuration": vars(cfg)}
-    for name in ("open", "closed"):
-        r = runs[name] = run(cfg, name == "closed")
-        np.savez_compressed(
-            path / (name + ".npz"),
-            nodes=r["nodes"],
-            intervals=r["intervals"],
-            estimates=r["estimates"],
-        )
-        report[name] = summary(r)
-        (path / "summary.json").write_text(
-            json.dumps(report, indent=2, default=str, allow_nan=False)
-        )
-    valid = all(r["status"] in ("budget", "pass_complete") for r in runs.values())
-    same_support = np.isclose(
-        runs["open"]["nodes"][-1, 0], runs["closed"]["nodes"][-1, 0], rtol=0, atol=1e-9
-    )
-    report["comparable_complete_phase_support"] = bool(valid and same_support)
-    (path / "summary.json").write_text(json.dumps(report, indent=2, default=str, allow_nan=False))
-    figures(runs, path)
+    print("Results directory", path, flush=True)
+    valid = True
+    for i in range(cfg.replicas):
+        trial = argparse.Namespace(**vars(cfg))
+        trial.root_seed, trial.replica = cfg.seed, i
+        trial.seed = trial_seed(cfg.seed, i)
+        if cfg.replicas > 1:
+            trial.output = path / f"trial_{i:04d}"
+            trial.output.mkdir()
+        print("Trial", i, "seed", trial.seed, flush=True)
+        report = {"configuration": vars(trial)}
+        names = ("open", "closed") if cfg.loop == "paired" else (cfg.loop,)
+        for name in names:
+            folder = trial.output
+            print("Running", name, folder.resolve(), flush=True)
+            r = run(trial, name == "closed")
+            np.savez_compressed(folder / (name + ".npz"), **{k: r[k] for k in ARRAYS})
+            report[name] = summary(r)
+            valid &= r["status"] in ("budget", "pass_complete")
+            if "open" in report and "closed" in report:
+                a, b = report["open"], report["closed"]
+                report["comparable_complete_phase_support"] = bool(
+                    all(z["status"] in ("budget", "pass_complete") for z in (a, b))
+                    and np.isclose(a["phase_rad"], b["phase_rad"], rtol=0, atol=1e-9)
+                )
+            (folder / "summary.json").write_text(
+                json.dumps(report, indent=2, default=str, allow_nan=False)
+            )
+            print(name, r["status"], r["error"] or "", flush=True)
+            if i == 0:
+                render(folder)
+    if cfg.replicas > 1:
+        from .phase_report import aggregate
+
+        aggregate(path)
     if not valid:
-        raise SystemExit("Incomplete run: inspect summary.json")
+        raise SystemExit("Incomplete trial(s): inspect saved summaries")
 
 
 if __name__ == "__main__":

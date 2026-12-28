@@ -24,7 +24,8 @@ class PhaseSimulator:
     No physical clock drives propagation or random sampling.
     """
 
-    def __init__(self, plant, *, steps=400, events=40, noise=(0., 0.)):
+    def __init__(self, plant, *, steps=400, events=40, noise=(0., 0.), regeneration=True):
+        self.regeneration = regeneration
         self.plant = b = plant
         self.force = f = b.force_module
         if (b.control_ae or b.contact_model != 'centre' or b.use_process_damping
@@ -78,6 +79,7 @@ class PhaseSimulator:
         if self.x.shape != x.shape or not np.isfinite(self.x).all():
             raise ValueError("Invalid interleaved modal initial state")
         self.x.flags.writeable = False
+        self.event_force = None
         self.history.clear()
         self.theta = self.seconds = 0.
         self.index = 0
@@ -106,7 +108,7 @@ class PhaseSimulator:
         h = end-a
         if h <= 0:
             raise ArithmeticError("Non-increasing phase")
-        old = len(self.history) == self.history.maxlen
+        old = self.regeneration and len(self.history) == self.history.maxlen
         if old:
             start, left, right, speed, stamp, width = self.history[0]
             if abs(a-start-self.pitch) > 1e-9 or h > width+1e-9:
@@ -126,9 +128,11 @@ class PhaseSimulator:
             else:
                 delayed, tau = state, 0.
             geometry = (theta, self.xy(theta), self.xy(theta-self.pitch), a+h/2)
-            _, load, _ = self.force.compute_face_milling_force(
+            _, load, info = self.force.compute_face_milling_force(
                 now, state, delayed, omega, ap, self.plant.ae_default,
                 tau_s=tau, delay_available=old, phase_geometry=geometry)
+            if c == 0 and self.event_force is None:
+                self.event_force = info  # right-hand load at the command event
             dx = self.force.modal_rhs(state, load)
             dx[1::2] += disturbance
             return dx/omega
@@ -157,6 +161,7 @@ class PhaseSimulator:
         tooth, j = divmod(self.index, self.events)
         # Optional modal acceleration in m/s^2, iid per angular event.
         d = b.dynamics_uncertainty_std*self.drive.standard_normal(b.K)
+        self.event_force = None
         peak = self._peak()
         self.reason = 'incomplete_advance'  # require reset after numerical failure
         for node in self.mesh[self.stops[j]+1:self.stops[j+1]+1]:
