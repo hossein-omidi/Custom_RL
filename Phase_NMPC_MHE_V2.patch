@@ -1,0 +1,1039 @@
+diff --git a/scripts/MPC/PHASE_STUDY.md b/scripts/MPC/PHASE_STUDY.md
+new file mode 100644
+index 0000000..8d1a466
+--- /dev/null
++++ b/scripts/MPC/PHASE_STUDY.md
+@@ -0,0 +1,139 @@
++# Angular NMPC and MHE study (V2)
++
++Base: hossein-omidi/Custom_RL, phase-domain-simulator,
++68489b5ae0dc392586501de75c712a51d61efe68. Existing simulator and legacy V4
++remain unchanged. The new entry point does not call Gym.step or PPO.
++CasADi 3.8.2 with IPOPT was used. Set OPENBLAS_NUM_THREADS=1 and OMP_NUM_THREADS=1
++before starting Python. Run from project root in the existing simulator environment.
++
++    python -m pip install casadi==3.8.2 matplotlib
++    python -m unittest discover -s tests -p "test_phase*.py" -v
++    python -m scripts.MPC.phase_study roughing results/R --points .83 .2 .83 .83 .42 .2 .42 .83
++    python -m scripts.MPC.phase_study finishing results/F --points .83 .2 .83 .83 .42 .2 .42 .83
++
++Replace the four illustrative x,y pairs in metres with measured sensor locations.
++Defaults: 2000 rpm, 0.1 mm, line y=0.2 m, 400 plant steps and 40 events per tooth,
++seed 42, 85 intervals. Outputs must use a fresh directory. Available options
++include --count, --rpm, --depth, --line, --seed, --noise (m and m/s),
++--disturbance (modal acceleration SD per encoder interval), --events, --steps,
++--prediction_substeps, --estimation_horizon, --horizon and --block.
++All horizons/counts use angular intervals. At 40 events/pitch,
++--horizon 40 --block 4 predicts one pitch with ten command blocks. Default
++horizon 8 and block 1 are smoke-test settings; check sensitivity including
++at least one pitch before research conclusions. The command is recomputed
++at each encoder event, even when future predicted commands are blocked.
++Move blocking is optional and does not imply real-time execution.
++
++## Mathematical conventions
++
++q and v are physical modal displacement and velocity; prime is d/dtheta.
++q'=v/omega and v'=(-2*zeta*wn*v-wn^2*q+(phi*Fz-grad(U))/M+d)/omega.
++Modal products/division are componentwise. Restrict the plant's original
++coupled membrane energy to the three compliance-selected modes (actual reset
++cutter line). q'=v/omega requires no measurement conversion. Angular pitch p
++is 2*pi/N. The history boundary is the moving cutter displacement phi^T q.
++The scalar axial chip law is h=f_z*sin(angle)+1000*sin(gamma_L)*(wc-wd)
++for the axial centre-contact plant. Startup disables regeneration for one pitch.
++Chip smoothing epsilon is 1e-5 mm; the smooth edge term approximates
++the no-chip zero-force convention. The force coefficients come from the force
++module. Engagement is integrated using two Gauss points per engaged insert
++per prediction substep, with proper phase wrap and simultaneous inserts.
++The resulting angular-averaged force is used by the structural RK4 stages.
++This averages angular geometry, not the full nonlinear delayed force.
++
++Chebyshev-Lobatto history solves H_theta=-H_xi/p. Matrix exponentials for
++linearly interpolated moving boundary values are precomputed. Intermediate
++structural RK stages estimate boundary evolution from the corresponding
++provisional state. Only the accepted endpoint updates the reduced history.
++This is an approximate coupled transition, not a formal fourth-order DDE
++scheme. The isolated delay transfer is checked on 513 frequencies up to the
++highest selected natural frequency at minimum spindle speed (threshold .015).
++The comparison test exercises the complete transition against a three-mode
++phase DDE reference at variable speed/depth and checks prediction refinement.
++Full-order reduction, chip smoothing, and large-amplitude contact errors
++require separate examination. The default prediction substeps are two;
++increase to four/eight for sensitivity checks. The last partial pass uses
++a dedicated shorter transition rather than a fictitious full encoder interval.
++
++## MHE and timing
++
++Only y=[w1..4,v1..4] in m and m/s and the preceding applied command enter
++estimation; physical model parameters and analytical cutter path are known.
++At reset use constant history equal to reconstructed initial cutter displacement.
++During collection, reconstruct retained q,v by least squares, shift measured
++cutter history using the model's substep transport and cubic Hermite interpolation
++of q with its physical velocity divided by the PRECEDING applied spindle speed.
++MHE uses n+1 consecutive measurements and n applied inputs, including initial
++y0. Its fixed history boundary is reconstructed from older measurements.
++It jointly estimates the window's initial q,v and held modal acceleration
++residuals by minimizing
++    sum_j ||(y_j - Phi_s x_j)/measurement_scale||² + sum_j ||d_j/10||²
++where the measurement map is [Phi*q,Phi*v]. Floors for measurement scale
++are [2e-6 m,0.002 m/s] (repeat four times), or the configured measurement SD
++if larger. The normalized initial state variable is centered on the first
++window observation solely for numerical scaling. The first observation is
++included once in the objective. Earlier measurements inform the fixed
++history; no overlapping fitted successor is treated as an independent prior.
++This is a deterministic regularized moving-window estimator with an approximate
++sensor-derived history prior, not a Bayesian arrival covariance estimate.
++The acceleration scale of 10 m/s² is a tuning parameter, not identified noise.
++Do not propagate partial terminal intervals through the estimator.
++
++## NMPC
++
++One model, two control strategies. Roughing optimizes speed and depth;
++finishing optimizes speed with known fixed depth. For each substep endpoint
++V=mean((w/w_limit)^2)+0.1 mean((v/0.1)^2). The stage value is averaged over
++prediction substeps. Minimize sum(V + .03*omega_min/omega + 1000*slack²
++- .1*active_fraction*ap/ap_max for roughing), plus .001 times the squared
++normalized move at each block boundary, plus final V. Last partial stage
++running terms are weighted by the fraction of a nominal event.
++This is a phase-weighted quality cost with a separate dimensionless duration
++penalty. No PPO reward scaling. Productivity credit represents nominal depth
++times phase progress, not verified net material removal. Settings are engineering
++starting points and require calibration against unstable runs.
++
++Slew constraints use the preceding nominal event duration dtheta/omega_prev:
++20000 rad/s² and 20 mm/s. First move uses one nominal prehistory interval.
++These are sampled-command limits, not a physical spindle motor model.
++Prediction move blocking holds identical commands within blocks; each change
++still uses the preceding one-event allowance (conservative for blocks).
++Plant bounds, roughing min depth .01 mm, fixed finishing depth,
++|w|/w_limit<=.8+slack at every prediction substep endpoint, 0<=slack<=.2.
++The physical plant checks all accepted integration nodes. These constraints
++are nominal, not guaranteed robust or continuous limits. The solver stops
++on failed optimization/invalid output; no unreported fallback.
++Warm-start shifted commands are projected onto physical bounds and sampled
++rate constraints; slack initial guesses are obtained by rolling them out.
++
++## Data and metrics
++
++NPZ nodes [rad,s,cutter x m,4 clean w,4 clean v,4 measured w,4 measured v].
++Intervals [rad/s,mm,accepted peak m,NMPC s,MHE s,decision s,
++MHE displacement residual RMS m,integral mean w² dt,integral mean v² dt,
++integral mean w² dtheta,integral mean v² dtheta].
++Row k connects nodes k and k+1. NaN residual means no completed MHE solve.
++Estimates [4 estimated w,4 estimated v,completed MHE mask] align with nodes.
++NaN estimate means no estimate was computed at that endpoint; collection
++estimates are available but excluded from MHE-only metrics. Final endpoints
++which do not initiate a new decision are intentionally not estimated.
++True plant states and physical outputs are confined to evaluation.
++The time RMS uses accepted-node trapezoids of four-location mean squares
++divided by elapsed time before square rooting. The angular RMS instead divides
++the angular integral by phase travel. Both are reported and must not be confused.
++MRR is nominal swept volume divided by time, not actual stock removal.
++Total variation includes the first move from reference. Solver wall times include
++first-solve setup; combined decision time includes warm start/TVPs and MHE.
++The fraction exceeding an event interval is diagnostic. The simulated controller
++assumes zero computation latency and is currently offline.
++
++sensors.png compares true physical responses; operation.png shows commands,
++accepted peak, physical interval duration and MHE residual/solve time;
++estimation.png compares measured, clean and fitted channels, only plotting
++the completed MHE estimates. Failure reasons and incomplete support appear in
++summary.json. Only compare equal phase support for completed runs
++(comparable_complete_phase_support). Failed partial numerical intervals are
++excluded from integrals and their failure phase is recorded. A solver failure
++stops without substitute commands. The paired runs use the same seed; no
++population/robustness claims are made. Repeat independent scenarios and
++report failure fractions and uncertainty separately before publication.
+diff --git a/scripts/MPC/phase_control.py b/scripts/MPC/phase_control.py
+new file mode 100644
+index 0000000..c83f450
+--- /dev/null
++++ b/scripts/MPC/phase_control.py
+@@ -0,0 +1,430 @@
++"""Shared angular transition, finite-window MHE, and economic NMPC."""
++
++from collections import deque
++from functools import lru_cache
++from time import perf_counter
++
++import casadi as ca
++import numpy as np
++from scipy.linalg import expm
++
++
++def transport(order, fraction):
++    """Chebyshev-Lobatto shift over a pitch fraction with linear boundary input.
++
++    Maps [history, starting boundary, boundary increment] to the new history.
++    The boundary at xi=0 is eliminated; xi=1 is one tooth pitch in the past.
++    """
++    if order < 2 or not 0 < fraction <= 1:
++        raise ValueError("Invalid history order or phase increment")
++    j = np.arange(order + 1)
++    xi = (1 - np.cos(np.pi * j / order)) / 2
++    c = (-1.0) ** j
++    c[[0, -1]] *= 2
++    D = (c[:, None] / c) / (xi[:, None] - xi + np.eye(order + 1))
++    D -= np.diag(D.sum(1))
++    A = np.zeros((order + 2, order + 2))
++    A[:order, :order] = -D[1:, 1:]
++    A[:order, order] = -D[1:, 0]
++    A[order, -1] = 1 / fraction
++    return ca.DM(expm(A * fraction)[:order])
++
++
++def delay_error(order, events, substeps, cycles):
++    """Maximum sampled complex transfer error of the discrete delay channel."""
++    E = np.asarray(transport(order, 1 / (events * substeps)))
++    A, B = E[:, :order], E[:, order:]
++    z = np.exp(2j * np.pi * np.linspace(0, cycles, 513) / (events * substeps))
++    rhs = B[:, 0][None, :] + (z[:, None] - 1) * B[:, 1]
++    response = np.linalg.solve(z[:, None, None] * np.eye(order) - A, rhs[:, :, None])[:, -1, 0]
++    return float(np.max(np.abs(response - z ** (-events * substeps))))
++
++
++class Model:
++    """Reduced axial plant with physical q,v and moving-centre angular history."""
++
++    def __init__(self, sim, order=26, substeps=2):
++        b, f = sim.plant, sim.force
++        self.b, self.sim = b, sim
++        if sim.events < 40 or f.EDGE_FORCE_WHEN_ZERO_CHIP:
++            raise ValueError("Use >=40 events/pitch and zero edge force without chip")
++        if not isinstance(substeps, int) or substeps < 2:
++            raise ValueError("At least two prediction substeps required")
++        self.order, self.substeps = order, substeps
++        lo, hi = f.entry_exit_angles(b.ae_default)
++        self.arcs = min(
++            b.N,
++            max(
++                1,
++                int(np.ceil((hi - lo + sim.pitch / (sim.events * substeps)) / sim.pitch + 1e-12)),
++            ),
++        )
++        self.ng = 11 + 4 * self.arcs
++        # Select modes on the actual reset cutter line and pass.
++        path = np.array([b.mode_vector(*sim.xy(t)) for t in np.linspace(0, sim.end, 41)])
++        score = np.mean(path**2, axis=0) / (b.M_modal * b.omega_vec**2)
++        self.sel = s = np.sort(np.argsort(-score)[:3])
++        self.P = P = b.Phi[:, s]
++        if P.shape != (4, 3) or np.linalg.cond(P) > 1e4:
++            raise ValueError("Poor sensor conditioning for retained modes")
++        self.pin = np.linalg.pinv(P)
++        self.h = sim.pitch / sim.events
++        self.n = 6 + order
++        self.last = int(np.ceil(sim.end / self.h - 1e-10)) - 1
++        self.tail = sim.end - self.last * self.h
++        if max(b.omega_vec[s]) * self.h / (b.omega_min * substeps) > 0.7:
++            raise ValueError("Refine prediction substeps for selected modes")
++        self.delay_error = delay_error(
++            order,
++            sim.events,
++            substeps,
++            max(b.omega_vec[s]) * sim.pitch / (2 * np.pi * b.omega_min),
++        )
++        if not np.isfinite(self.delay_error) or self.delay_error > 0.015:
++            raise ValueError(
++                "Refine prediction substeps or Chebyshev order for retained bandwidth"
++            )
++        self.shift = np.asarray(transport(order, 1 / (sim.events * substeps)))
++        self.transition = self._transition(self.h)
++        self.tail_transition = (
++            self.transition if abs(self.tail - self.h) < 1e-10 else self._transition(self.tail)
++        )
++
++    def observe(self, x):
++        return ca.vertcat(self.P @ x[:3], self.P @ x[3:6])
++
++    def phi(self, k):
++        return self.b.mode_vector(*self.sim.xy(k * self.h))[self.sel]
++
++    def _transition(self, width):
++        b, f, s = self.b, self.sim.force, self.sel
++        pairs = (s[:, None] * b.K + s).ravel()
++        H = ca.DM(b.membrane_H[np.ix_(pairs, pairs)])
++        m, wn, zeta = map(ca.DM, (b.M_modal[s], b.omega_vec[s], b.zeta_vec[s]))
++        q = ca.SX.sym("q", 3)
++        z = ca.kron(q, q)
++        restore = ca.Function("restore", [q], [ca.gradient(0.5 * ca.dot(z, H @ z), q)])
++        X = ca.SX.sym("x", self.n)
++        U = ca.SX.sym("u", 2)
++        G = ca.SX.sym("geometry", self.ng, self.substeps)
++        d = ca.SX.sym("accel", 3)
++        step = width / self.substeps
++        E = transport(self.order, step / self.sim.pitch)
++        half = transport(self.order, step / (2 * self.sim.pitch))[-1, :]
++        x, hist = X[:6], X[6:]
++        outputs = []
++        for i in range(self.substeps):
++            g = G[:, i]
++            a, mid, end = g[:3], g[3:6], g[6:9]
++            wc = ca.dot(a, x[:3])
++
++            def delayed(state, phi, row):
++                return row @ ca.vertcat(hist, wc, ca.dot(phi, state[:3]) - wc)
++
++            def rhs(state, phi, wd):
++                q, v = state[:3], state[3:]
++                regen = (
++                    f.MODAL_DISPLACEMENT_TO_MM * np.sin(f.gamma_L) * g[9] * (ca.dot(phi, q) - wd)
++                )
++                chip = f.cf * g[10 : 10 + 2 * self.arcs] + regen
++                r = ca.sqrt(chip**2 + 1e-10)
++                force = U[1] * ca.dot(
++                    g[10 + 2 * self.arcs : -1], f.Ka * (chip + r) / 2 + f.Kae * (1 + chip / r) / 2
++                )
++                acc = -2 * zeta * wn * v - wn**2 * q + (phi * force - restore(q)) / m + d
++                return ca.vertcat(v, acc) / U[0]
++
++            k1 = rhs(x, a, hist[-1])
++            x2 = x + step * k1 / 2
++            k2 = rhs(x2, mid, delayed(x2, mid, half))
++            x3 = x + step * k2 / 2
++            k3 = rhs(x3, mid, delayed(x3, mid, half))
++            x4 = x + step * k3
++            k4 = rhs(x4, end, delayed(x4, end, E[-1, :]))
++            x = x + step * (k1 + 2 * k2 + 2 * k3 + k4) / 6
++            hist = E @ ca.vertcat(hist, wc, ca.dot(end, x[:3]) - wc)
++            outputs.append(self.observe(x))
++        return ca.Function(
++            "transition", [X, U, G, d], [ca.vertcat(x, hist), ca.horzcat(*outputs)]
++        )
++
++    def F(self, x, u, g, d):
++        return self.transition(x, u, g, d)[0]
++
++    @lru_cache(maxsize=512)
++    def geometry(self, k):
++        """Two Gauss points per engaged insert and structural substep.
++
++        Include every insert, including simultaneous engagement and phase wrap.
++        The force evaluated by RK is an angular average over the substep.
++        """
++        if not 0 <= k <= self.last:
++            raise ValueError("Prediction outside machining pass")
++        b, sim = self.b, self.sim
++        lo, hi = sim.force.entry_exit_angles(b.ae_default)
++        width = (self.tail if k == self.last else self.h) / self.substeps
++        cols = []
++        for i in range(self.substeps):
++            a = k * self.h + i * width
++            phi = [b.mode_vector(*sim.xy(t))[self.sel] for t in (a, a + width / 2, a + width)]
++            sine, weights = [], []
++            for j in range(b.N):
++                start = (a + sim.force.theta0 + j * sim.pitch) % (2 * np.pi)
++                # The interval can straddle 2*pi, while engagement is in [0,pi].
++                arcs = [
++                    (max(lo, start + shift), min(hi, start + shift + width))
++                    for shift in (0.0, -2 * np.pi)
++                ]
++                active = [(l, r) for l, r in arcs if r - l > 1e-13]
++                if not active:
++                    continue
++                l, r = active[0]
++                sine.extend(np.sin((l + r) / 2 + (r - l) * np.array([-1.0, 1.0]) / np.sqrt(12)))
++                weights.extend([(r - l) / (2 * width)] * 2)
++            if len(sine) > 2 * self.arcs:
++                raise ArithmeticError("Unexpected engagement arc count")
++            sine.extend([0.0] * (2 * self.arcs - len(sine)))
++            weights.extend([0.0] * (2 * self.arcs - len(weights)))
++            # Active nominal swept distance as fraction of this substep.
++            progress = max(
++                0.0,
++                min(sim.feed * (a + width), b._pass_feed_end_m)
++                - max(sim.feed * a, b._pass_feed_start_m),
++            ) / (sim.feed * width)
++            cols.append(np.r_[*phi, float(k >= sim.events), sine, weights, progress])
++        return np.column_stack(cols)
++
++
++def solve(o):
++    start = perf_counter()
++    sol = o.solve()
++    g = np.asarray(sol.value(o.g)).reshape(-1)
++    lo, hi = [np.asarray(sol.value(v)).reshape(-1) for v in (o.lbg, o.ubg)]
++    if (
++        not sol.stats()["success"]
++        or not np.isfinite(sol.value(o.f))
++        or not np.isfinite(g).all()
++        or np.any(g < lo - 1e-6)
++        or np.any(g > hi + 1e-6)
++    ):
++        raise RuntimeError("Invalid NLP solution")
++    return sol, perf_counter() - start
++
++
++def setup(o, cost):
++    o.minimize(cost)
++    o.solver(
++        "ipopt",
++        {"print_time": False},
++        {"print_level": 0, "sb": "yes", "max_iter": 100, "tol": 1e-7, "bound_relax_factor": 0.0},
++    )
++
++
++class Estimator:
++    """Regularized finite-window MHE with a sensor-derived fixed history prior."""
++
++    def __init__(self, m, first, n=8):
++        if n < 1 or first.theta != 0 or first.reason is not None:
++            raise ValueError(
++                "Estimator requires a fresh full initial sample and positive horizon"
++            )
++        if np.asarray(first.y).shape != (8,) or not np.isfinite(first.y).all():
++            raise ValueError("Expected eight finite sensor channels")
++        self.m, self.n = m, n
++        self.window = deque([np.asarray(first.y).copy()], maxlen=n + 1)
++        self.inputs = deque(maxlen=n)
++        self.k = 0
++        self.current = self.initial(np.asarray(first.y))
++        self.history = deque([self.current[6:].copy()], maxlen=n + 1)
++        self.o = o = ca.Opti()
++        self.A = o.parameter(m.n)
++        self.Y = o.parameter(8, n + 1)
++        self.U = o.parameter(2, n)
++        self.G = o.parameter(m.ng, m.substeps * n)
++        self.Z = o.variable(6)
++        self.D = o.variable(3, n)
++        # y at the window start observes all retained q,v. The fixed delay
++        # prior carries older samples; no reuse of the last smoothed state
++        # as an independent statistical observation.
++        x = ca.vertcat(self.A[:6] + ca.DM([1e-4] * 3 + [0.05] * 3) * self.Z, self.A[6:])
++        scale = ca.DM(np.repeat(np.maximum(m.sim.noise, [2e-6, 0.002]), 4))
++        cost = ca.sumsqr(self.D)
++        for j in range(n + 1):
++            cost += ca.sumsqr((m.observe(x) - self.Y[:, j]) / scale)
++            if j < n:
++                g = self.G[:, m.substeps * j : m.substeps * (j + 1)]
++                x = m.F(x, self.U[:, j], g, 10 * self.D[:, j])
++        self.out = x
++        setup(o, cost)
++
++    def initial(self, y):
++        q, v = self.m.pin @ y[:4], self.m.pin @ y[4:]
++        return np.r_[q, v, np.full(self.m.order, self.m.phi(0) @ q)]
++
++    def update(self, sample):
++        m = self.m
++        self.k += 1
++        if (
++            sample.reason
++            or not np.isclose(sample.theta, self.k * m.h, atol=1e-9, rtol=0)
++            or np.asarray(sample.y).shape != (8,)
++            or not np.isfinite(sample.y).all()
++            or sample.applied is None
++        ):
++
++            raise ValueError("Expected one complete encoder interval")
++        omega, depth = sample.applied
++        b = m.b
++        if not (b.omega_min <= omega <= b.omega_max and b.ap_min <= depth <= b.ap_max):
++            raise ValueError("Invalid applied input")
++        q = m.pin @ sample.y[:4]
++        q0, v0 = m.pin @ self.window[-1][:4], m.pin @ self.window[-1][4:]
++        v = m.pin @ sample.y[4:]
++        omega = sample.applied[0]
++        # Cubic Hermite modal interpolation uses the preceding actual speed.
++        # Reconstruct the moving cutter boundary at internal prediction nodes.
++        h = self.history[-1]
++        old = m.phi(self.k - 1) @ q0
++        for i in range(1, m.substeps + 1):
++            s = i / m.substeps
++            qi = (
++                q0
++                + s * s * (3 - 2 * s) * (q - q0)
++                + m.h / omega * s * (1 - s) * ((1 - s) * v0 - s * v)
++            )
++            wc = m.phi(self.k - 1 + s) @ qi
++            h = m.shift @ np.r_[h, old, wc - old]
++            old = wc
++        self.history.append(h)
++        self.inputs.append(sample.applied)
++        self.window.append(sample.y.copy())
++        if self.k < self.n:
++            self.current = np.r_[q, m.pin @ sample.y[4:], h]
++            return self.current, 0.0
++        prior = self.initial(self.window[0])
++        prior[6:] = self.history[0]
++        for p, v in [
++            (self.A, prior),
++            (self.Y, np.array(self.window).T),
++            (self.U, np.array(self.inputs).T),
++            (self.G, np.hstack([m.geometry(i) for i in range(self.k - self.n, self.k)])),
++        ]:
++            self.o.set_value(p, v)
++        self.o.set_initial(self.Z, 0)
++        sol, elapsed = solve(self.o)
++        D = np.asarray(sol.value(self.D)).reshape(3, self.n)
++        self.o.set_initial(self.D, np.c_[D[:, 1:], D[:, -1]])
++        self.current = np.asarray(sol.value(self.out)).reshape(-1)
++        if not np.isfinite(self.current).all():
++            raise RuntimeError("Invalid MHE state")
++        return self.current, elapsed
++
++
++class Controller:
++    """Condensed single shooting with optional angular control move blocking."""
++
++    def __init__(self, m, previous, n=8, block=1, terminal=False):
++        if min(n, block) < 1:
++            raise ValueError("Positive horizon and move block required")
++        self.m, self.prev, self.n = m, np.array(previous, float), n
++        if self.prev.shape != (2,) or not np.isfinite(self.prev).all():
++            raise ValueError("Expected a valid previous physical command")
++        self.block, self.terminal = block, terminal
++        b = m.b
++        if not (
++            b.omega_min <= self.prev[0] <= b.omega_max and b.ap_min <= self.prev[1] <= b.ap_max
++        ):
++            raise ValueError("Previous command outside physical bounds")
++        if not b.control_ap and self.prev[1] != m.sim.fixed:
++            raise ValueError("Finishing depth must match the simulator")
++        self.o = o = ca.Opti()
++        self.X = o.parameter(m.n)
++        self.P = o.parameter(2)
++        self.G = o.parameter(m.ng, n * m.substeps)
++        self.moves = o.variable(2 if b.control_ap else 1, int(np.ceil(n / block)))
++        self.slack = o.variable(1, n)
++        o.subject_to(o.bounded(0, self.slack, 0.2))
++        prev, x, cost = self.P, self.X, 0
++        controls = []
++        for i in range(n):
++            dt = m.h / prev[0]
++            w = self.moves[0, i // block] * b.omega_max
++            ap = self.moves[1, i // block] * b.ap_max if b.control_ap else self.P[1]
++            du = (w - prev[0]) / (20000 * dt)
++            if b.control_ap:
++                du = ca.vertcat(du, (ap - prev[1]) / (20 * dt))
++            u = ca.vertcat(w, ap)
++            controls.append(u)
++            if i % block == 0:
++                o.subject_to(o.bounded(-1, du, 1))
++                o.subject_to(o.bounded(b.omega_min, w, b.omega_max))
++                if b.control_ap:
++                    o.subject_to(o.bounded(max(0.01, b.ap_min), ap, b.ap_max))
++            g = self.G[:, m.substeps * i : m.substeps * (i + 1)]
++            tail = terminal and i == n - 1
++            transition = m.tail_transition if tail else m.transition
++            x, y = transition(x, u, g, ca.DM.zeros(3))
++            z = y[:4, :] / b.w_limit
++            o.subject_to(ca.vec(ca.vertcat(z, -z)) <= 0.8 + self.slack[i])
++            # Uniform phase-weighted mean over prediction substep endpoints.
++            vibration = (ca.sumsqr(z) + 0.1 * ca.sumsqr(y[4:, :] / 0.1)) / (4 * m.substeps)
++            ratio = m.tail / m.h if tail else 1.0
++            cost += ratio * (vibration + 0.03 * b.omega_min / w + 1000 * self.slack[i] ** 2)
++            if i % block == 0:
++                cost += 0.001 * ca.sumsqr(du)
++            if b.control_ap:
++                cost -= ratio * 0.1 * ca.sum2(g[-1, :]) / m.substeps * ap / b.ap_max
++            prev = u
++        self.first = controls[0]
++        self.controls = ca.horzcat(*controls)
++        self.solution = None
++        setup(
++            o,
++            cost
++            + (ca.sumsqr(m.observe(x)[:4] / b.w_limit) + 0.1 * ca.sumsqr(m.observe(x)[4:] / 0.1))
++            / 4,
++        )
++
++    def command(self, k, x):
++        m, b = self.m, self.m.b
++        if np.asarray(x).shape != (m.n,) or not np.isfinite(x).all():
++            raise FloatingPointError("Invalid estimated state")
++        if k < 0 or k + self.n - 1 > m.last or self.terminal != (k + self.n - 1 == m.last):
++            raise ValueError("Controller horizon does not match phase pass boundary")
++        geometry = [m.geometry(i) for i in range(k, k + self.n)]
++        self.o.set_value(self.X, x)
++        self.o.set_value(self.P, self.prev)
++        self.o.set_value(self.G, np.hstack(geometry))
++        # Shift previous commands onto the new block grid, project sequentially
++        # to rate constraints. Roll out a dynamically consistent initial guess.
++        moves, slacks = [], []
++        u = self.prev.copy()
++        for i, g in enumerate(geometry):
++            if i % self.block == 0:
++                target = u if self.solution is None else self.solution[:, min(i + 1, self.n - 1)]
++                delta = np.array([20000.0, 20.0]) * m.h / u[0]
++                u = np.clip(target, u - delta, u + delta)
++                u = np.clip(u, [b.omega_min, max(0.01, b.ap_min)], [b.omega_max, b.ap_max])
++                if not b.control_ap:
++                    u[1] = self.prev[1]
++                moves.append((u / [b.omega_max, b.ap_max])[: self.moves.size1()])
++            F = m.tail_transition if self.terminal and i == self.n - 1 else m.transition
++            out, y = F(x, u, g, np.zeros(3))
++            x = np.asarray(out).ravel()
++            if not np.isfinite(x).all():
++                raise RuntimeError("Nonfinite warm-start prediction")
++            slacks.append(np.clip(np.max(np.abs(np.asarray(y)[:4])) / b.w_limit - 0.8, 0, 0.2))
++        self.o.set_initial(self.moves, np.array(moves).T)
++        self.o.set_initial(self.slack, np.array(slacks)[None, :])
++        sol, t = solve(self.o)
++        self.solution = np.asarray(sol.value(self.controls)).reshape(2, self.n)
++        u = np.asarray(sol.value(self.first)).ravel()
++        # Numerical tolerance only: verify actual command after clipping.
++        u = np.clip(u, [b.omega_min, b.ap_min], [b.omega_max, b.ap_max])
++        if not b.control_ap:
++            u[1] = self.prev[1]
++        if not np.isfinite(u).all() or np.any(
++            np.abs(u - self.prev) > np.array([20000.0, 20.0]) * m.h / self.prev[0] + 1e-7
++        ):
++            raise RuntimeError("Command violates physical slew limit")
++        return u, t
+diff --git a/scripts/MPC/phase_study.py b/scripts/MPC/phase_study.py
+new file mode 100644
+index 0000000..529f081
+--- /dev/null
++++ b/scripts/MPC/phase_study.py
+@@ -0,0 +1,290 @@
++"""Paired encoder-domain benchmark. Run with python -m scripts.MPC.phase_study."""
++
++import argparse
++import json
++from pathlib import Path
++from time import perf_counter
++
++import numpy as np
++from custom_rl.plants.plate import PlatePlant
++from custom_rl.plants.phase_simulator import PhaseSimulator
++from .phase_control import Model, Estimator, Controller
++
++
++class StudyPlant(PhaseSimulator):
++    """Integrate true four-location mean squares at every accepted RK node."""
++
++    def power(self):
++        w, v = self.plant.modal_to_physical(self.x)
++        return np.array([w @ w, v @ v]) / 4
++
++    def _segment(self, *args):
++        t, phase, start = self.seconds, self.theta, self.power()
++        super()._segment(*args)
++        mean = (start + self.power()) / 2
++        self.energy += (self.seconds - t) * mean
++        self.phase_energy += (self.theta - phase) * mean
++
++
++def run(cfg, closed):
++    rough = cfg.mode == "roughing"
++    b = PlatePlant(
++        sensor_points=np.reshape(cfg.points, (4, 2)),
++        randomize_y0=False,
++        control_ap=rough,
++        ap_fixed=cfg.depth,
++        randomize_ap=False,
++        dynamics_uncertainty_std=cfg.disturbance,
++    )
++    s = StudyPlant(b, steps=cfg.steps, events=cfg.events, noise=cfg.noise)
++    y = s.reset(cfg.seed, y_cutter=cfg.line)
++    u = np.array([cfg.rpm * np.pi / 30, cfg.depth])
++    if not (b.omega_min <= u[0] <= b.omega_max and max(0.01, b.ap_min) <= u[1] <= b.ap_max):
++        raise ValueError("Invalid starting command")
++    initial = u.copy()
++    m = None
++    if closed and not y.reason:
++        m = Model(s, substeps=getattr(cfg, "prediction_substeps", 2))
++        mhe = Estimator(m, y, getattr(cfg, "estimation_horizon", 8))
++        mpc = Controller(
++            m,
++            u,
++            min(cfg.horizon, m.last + 1),
++            getattr(cfg, "block", 1),
++            cfg.horizon >= m.last + 1,
++        )
++        x = mhe.current
++    samples, intervals, estimates = [], [], []
++    failed_decision_s = None
++    failure_phase = None
++    status = "budget"
++    error = None
++    for k in range(cfg.count + 1):
++        # True outputs are confined to evaluation.
++        clean = np.concatenate(b.modal_to_physical(s.x))
++        samples.append(np.r_[y.theta, y.seconds, y.xy_m[0], clean, y.y])
++        estimates.append(np.r_[np.full(8, np.nan), 0.0])
++        if y.reason:
++            status = y.reason
++            break
++        if k == cfg.count:
++            break
++        elapsed = tm = te = 0.0
++        residual = np.nan
++        if closed:
++            t0 = perf_counter()
++            try:
++                if k:
++                    x, te = mhe.update(y)
++                    mpc.prev = np.asarray(y.applied)
++                estimate = np.asarray(m.observe(x)).ravel()
++                estimates[-1] = np.r_[estimate, float(te > 0)]
++                if te:
++                    residual = np.sqrt(np.mean((estimate[:4] - y.y[:4]) ** 2))
++                remaining = m.last - k + 1
++                n = min(cfg.horizon, remaining)
++                terminal = remaining <= cfg.horizon
++                if n != mpc.n or terminal != mpc.terminal:
++                    mpc = Controller(m, mpc.prev, n, getattr(cfg, "block", 1), terminal)
++                u, tm = mpc.command(k, x)
++            except (RuntimeError, FloatingPointError) as exc:
++                failed_decision_s = perf_counter() - t0
++                failure_phase = y.theta
++                status, error = "solver_failure", str(exc)
++                break
++            elapsed = perf_counter() - t0
++        s.energy = np.zeros(2)
++        s.phase_energy = np.zeros(2)
++        try:
++            y = s.advance(*u) if rough else s.advance(u[0])
++        except (RuntimeError, ArithmeticError, ValueError) as exc:
++            # Retain all complete records. A failed partial interval is
++            # explicitly excluded from performance integrals.
++            status, error = "numerical_failure", str(exc)
++            failure_phase = s.theta
++            break
++        np.testing.assert_allclose(y.applied, u, rtol=1e-10, atol=1e-12)
++        intervals.append(
++            [*y.applied, y.peak_m, tm, te, elapsed, residual, *s.energy, *s.phase_energy]
++        )
++    return dict(
++        nodes=np.array(samples),
++        intervals=np.array(intervals).reshape(-1, 11),
++        estimates=np.array(estimates),
++        failed_decision_s=failed_decision_s,
++        failure_phase=failure_phase,
++        initial=initial.tolist(),
++        status=status,
++        error=error,
++        limit=b.w_limit,
++        ae=b.ae_default,
++        modes=m.sel.tolist() if m is not None else [],
++        retained_hz=(b.omega_vec[m.sel] / (2 * np.pi)).tolist() if m is not None else [],
++        delay_error=m.delay_error if m is not None else None,
++    )
++
++
++def summary(r):
++    a, b = r["nodes"], r["intervals"]
++    out = {k: v for k, v in r.items() if k not in ("nodes", "intervals", "estimates")}
++    out.update(intervals=len(b), seconds=float(a[-1, 1]), phase_rad=float(a[-1, 0]))
++    if not len(b):
++        return out
++    if len(a) != len(b) + 1:
++        raise ValueError("Inconsistent interval record")
++    dt = np.diff(a[:, 1])
++    if not (np.all(dt > 0) and np.all(np.diff(a[:, 0]) > 0)):
++        raise ValueError("Nonmonotone record")
++    for name in ("w_rms_m", "v_rms_m_s"):
++        col = 7 if name.startswith("w") else 8
++        out[name] = float(np.sqrt(b[:, col].sum() / dt.sum()))
++    out["phase_w_rms_m"] = float(np.sqrt(b[:, 9].sum() / np.diff(a[:, 0]).sum()))
++    out["phase_v_rms_m_s"] = float(np.sqrt(b[:, 10].sum() / np.diff(a[:, 0]).sum()))
++    out["peak_m"] = float(max(b[:, 2].max(), np.max(abs(a[0, 3:7]))))
++    out["nominal_volume_mm3"] = float(-1000 * r["ae"] * (np.diff(a[:, 2]) @ b[:, 1]))
++    out["mean_mrr_mm3_s"] = out["nominal_volume_mm3"] / dt.sum()
++    out["total_variation_rad_s_mm"] = (
++        np.abs(np.diff(np.vstack([r["initial"], b[:, :2]]), axis=0)).sum(0).tolist()
++    )
++    if r["modes"]:
++        out["mhe_updates"] = int((b[:, 4] > 0).sum())
++        out["decision_p95_s"] = float(np.percentile(b[:, 5], 95))
++        out["over_interval_fraction"] = float(np.mean(b[:, 5] > dt))
++        valid = r["estimates"][:, 8].astype(bool)
++        if valid.any():
++            e = r["estimates"][valid, :8] - a[valid, 3:11]
++            out["mhe_true_w_rmse_m"] = float(np.sqrt(np.mean(e[:, :4] ** 2)))
++            out["mhe_true_v_rmse_m_s"] = float(np.sqrt(np.mean(e[:, 4:] ** 2)))
++    return out
++
++
++def figures(runs, path):
++    import matplotlib
++
++    matplotlib.use("Agg")
++    import matplotlib.pyplot as plt
++
++    fig, axes = plt.subplots(4, 2, figsize=(12, 10), sharex=True, layout="constrained")
++    for name, r in runs.items():
++        a, b = r["nodes"], r["intervals"]
++        for j in range(8):
++            ax = axes[j % 4, j // 4]
++            ax.plot(a[:, 0], a[:, 3 + j] * (1e6 if j < 4 else 1), label=name, lw=1.2)
++            ax.set_ylabel(f"S{j%4+1} " + ("w [µm]" if j < 4 else "v [m/s]"))
++    fig.suptitle(" | ".join(f"{name}: {r['status']}" for name, r in runs.items()))
++    axes[0, 0].legend()
++    for ax in axes[-1]:
++        ax.set_xlabel("Spindle phase [rad]")
++    fig.savefig(path / "sensors.png", dpi=160)
++    plt.close(fig)
++    fig, axes = plt.subplots(3, 2, figsize=(12, 8), sharex=True, layout="constrained")
++    for name, r in runs.items():
++        a, b = r["nodes"], r["intervals"]
++        if not len(b):
++            continue
++        t = a[:, 0]
++        for ax, val in zip(
++            axes.flat,
++            [b[:, 0] * 30 / np.pi, b[:, 1], b[:, 2] / r["limit"], np.diff(a[:, 1]) * 1000],
++        ):
++            ax.stairs(val, t, baseline=None, label=name)
++        if r["modes"]:
++            axes[2, 0].plot(t[:-1], b[:, 6] * 1e6)
++            for j, label in [(3, "NMPC"), (4, "MHE"), (5, "Decision")]:
++                axes[2, 1].plot(
++                    t[:-1], np.where(b[:, j] > 0, b[:, j] * 1000, np.nan), label=label
++                )
++            axes[2, 1].legend()
++    axes[1, 0].axhline(1, ls="--", color="k")
++    axes[0, 0].legend()
++    for ax, label in zip(
++        axes.flat,
++        [
++            "Spindle [rpm]",
++            "Depth [mm]",
++            "Interval peak / limit",
++            "Interval [ms]",
++            "MHE sensor residual RMS [µm]",
++            "Wall time [ms]",
++        ],
++    ):
++        ax.set_ylabel(label)
++    for ax in axes[-1]:
++        ax.set_xlabel("Spindle phase [rad]")
++    fig.savefig(path / "operation.png", dpi=160)
++    plt.close(fig)
++
++    r = runs["closed"]
++    a, e = r["nodes"], r["estimates"]
++    mask = e[:, 8] > 0
++    fig, axes = plt.subplots(4, 2, figsize=(12, 10), sharex=True, layout="constrained")
++    for j in range(8):
++        ax = axes[j % 4, j // 4]
++        scale = 1e6 if j < 4 else 1.0
++        ax.plot(a[:, 0], a[:, 3 + j] * scale, label="clean")
++        ax.plot(a[:, 0], a[:, 11 + j] * scale, label="measured", alpha=0.55)
++        ax.plot(a[:, 0], np.where(mask, e[:, j] * scale, np.nan), label="MHE", ls="--")
++        ax.set_ylabel(f"S{j%4+1} " + ("w [µm]" if j < 4 else "v [m/s]"))
++    axes[0, 0].legend()
++    for ax in axes[-1]:
++        ax.set_xlabel("Spindle phase [rad]")
++    fig.savefig(path / "estimation.png", dpi=160)
++    plt.close(fig)
++
++
++def main():
++    p = argparse.ArgumentParser()
++    p.add_argument("mode", choices=["roughing", "finishing"])
++    p.add_argument("output", type=Path)
++    p.add_argument("--points", type=float, nargs=8, required=True)
++    for key, default in dict(
++        seed=42,
++        steps=400,
++        events=40,
++        count=85,
++        horizon=8,
++        block=1,
++        estimation_horizon=8,
++        prediction_substeps=2,
++        rpm=2000.0,
++        depth=0.1,
++        line=0.2,
++        disturbance=0.0,
++    ).items():
++        p.add_argument("--" + key, type=type(default), default=default)
++    p.add_argument("--noise", type=float, nargs=2, default=[0.0, 0.0])
++    cfg = p.parse_args()
++    if (
++        min(cfg.count, cfg.horizon, cfg.block, cfg.estimation_horizon, cfg.prediction_substeps)
++        < 1
++    ):
++        p.error("Positive count and horizon required")
++    path = cfg.output
++    path.mkdir(parents=True, exist_ok=False)
++    runs = {}
++    report = {"configuration": vars(cfg)}
++    for name in ("open", "closed"):
++        r = runs[name] = run(cfg, name == "closed")
++        np.savez_compressed(
++            path / (name + ".npz"),
++            nodes=r["nodes"],
++            intervals=r["intervals"],
++            estimates=r["estimates"],
++        )
++        report[name] = summary(r)
++        (path / "summary.json").write_text(
++            json.dumps(report, indent=2, default=str, allow_nan=False)
++        )
++    valid = all(r["status"] in ("budget", "pass_complete") for r in runs.values())
++    same_support = np.isclose(
++        runs["open"]["nodes"][-1, 0], runs["closed"]["nodes"][-1, 0], rtol=0, atol=1e-9
++    )
++    report["comparable_complete_phase_support"] = bool(valid and same_support)
++    (path / "summary.json").write_text(json.dumps(report, indent=2, default=str, allow_nan=False))
++    figures(runs, path)
++    if not valid:
++        raise SystemExit("Incomplete run: inspect summary.json")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/test_phase_control.py b/tests/test_phase_control.py
+new file mode 100644
+index 0000000..a57aac0
+--- /dev/null
++++ b/tests/test_phase_control.py
+@@ -0,0 +1,156 @@
++import unittest
++from types import SimpleNamespace
++
++import numpy as np
++
++from scripts.MPC.phase_control import transport
++from scripts.MPC.phase_study import run, summary
++
++
++class TestControl(unittest.TestCase):
++    def test_history_band(self):
++        # Constant-speed sinusoid through the discrete history alone.
++        E = np.asarray(transport(26, 1 / 80))
++        A, B = E[:, :26], E[:, 26:]
++        self.assertLess(max(abs(np.linalg.eigvals(A))), 1)
++        for cycles in np.linspace(0, 104 * 60 / (400 * 4), 501):
++            z = np.exp(2j * np.pi * cycles / 80)
++            out = np.linalg.solve(z * np.eye(26) - A, B @ [1, z - 1])[-1]
++            self.assertLess(abs(out - z**-80), 0.009)
++
++    def test_two_modes(self):
++        for mode in ("roughing", "finishing"):
++            cfg = SimpleNamespace(
++                mode=mode,
++                points=[0.83, 0.2, 0.83, 0.83, 0.42, 0.2, 0.42, 0.83],
++                depth=0.1,
++                rpm=2000.0,
++                noise=(1e-7, 1e-5),
++                disturbance=0.01,
++                steps=400,
++                events=40,
++                count=11,
++                seed=42,
++                line=0.2,
++                horizon=4,
++            )
++            r = run(cfg, True)
++            a, b = r["nodes"], r["intervals"]
++            self.assertEqual(r["status"], "budget", r["error"])
++            self.assertEqual(summary(r)["mhe_updates"], 3)
++            self.assertEqual(len(a), 12)
++            np.testing.assert_allclose(np.diff(a[:, 1]) * b[:, 0], np.pi / 80)
++            if mode == "finishing":
++                np.testing.assert_allclose(b[:, 1], 0.1)
++            u = np.vstack([r["initial"], b[:, :2]])
++            change = np.abs(np.diff(u, axis=0))
++            limit = (np.pi / 80 / u[:-1, 0, None]) * np.array([20000.0, 20.0])
++            self.assertTrue((change <= limit + 1e-7).all())
++            self.assertTrue(np.isfinite(summary(r)["w_rms_m"]))
++
++    def test_reduced_transition_reference(self):
++        from scripts.MPC.phase_control import Model
++        from custom_rl.plants.plate import PlatePlant
++        from custom_rl.plants.phase_simulator import PhaseSimulator
++
++        b = PlatePlant(
++            sensor_points=((0.83, 0.2), (0.83, 0.83), (0.42, 0.2), (0.42, 0.83)),
++            randomize_y0=False,
++            m_max=1,
++            n_max=3,
++        )
++        sim = PhaseSimulator(b)
++        errors = []
++        for nsub in (2, 4):
++            sim.reset(y_cutter=0.2)
++            m = Model(sim, substeps=nsub)
++            x = np.zeros(m.n)
++            reduced, reference = [], []
++            # Variable speed AND depth across the complete delayed window.
++            for k in range(120):
++                rpm = 400 if k < 40 else 4000 if k < 80 else 1100
++                ap = 0.1 if k < 40 else 0.15 if k < 80 else 0.08
++                u = [rpm * np.pi / 30, ap]
++                x = np.asarray(m.F(x, u, m.geometry(k), np.zeros(3))).ravel()
++                y = sim.advance(*u)
++                self.assertIsNone(y.reason)
++                reduced.append(np.asarray(m.observe(x)).ravel())
++                reference.append(y.y)
++            a, c = np.array(reduced), np.array(reference)
++            errors.append(
++                [
++                    np.linalg.norm((a - c)[:, s]) / np.linalg.norm(c[:, s])
++                    for s in (slice(4), slice(4, 8))
++                ]
++            )
++        print("Relative reduced prediction error [w,v]:", errors)
++        self.assertTrue(np.all(np.array(errors[0]) < 0.005))
++        self.assertTrue(np.all(np.array(errors[1]) < errors[0]))
++
++    def test_warmup_history_and_partial_tail(self):
++        from scripts.MPC.phase_control import Model, Estimator, Controller
++        from custom_rl.plants.plate import PlatePlant
++        from custom_rl.plants.phase_simulator import PhaseSimulator
++
++        points = ((0.83, 0.2), (0.83, 0.83), (0.42, 0.2), (0.42, 0.83))
++        b = PlatePlant(sensor_points=points, randomize_y0=False)
++        s = PhaseSimulator(b)
++        initial = np.zeros(2 * b.K)
++        initial[0] = 1e-5
++        y = s.reset(x0=initial, y_cutter=0.2)
++        m = Model(s)
++        e = Estimator(m, y, n=8)
++        self.assertGreater(np.linalg.norm(e.current[6:]), 0)
++        state, timing = e.update(s.advance(100.0, 0.1))
++        self.assertEqual(timing, 0.0)
++        self.assertGreater(np.linalg.norm(state[6:]), 0)
++        # Tail is shorter than one measurement increment.
++        b = PlatePlant(
++            sensor_points=points,
++            randomize_y0=False,
++            x_pass_end_tol=0.999997,
++            control_ap=False,
++            ap_fixed=0.1,
++        )
++        s = PhaseSimulator(b)
++        y = s.reset(y_cutter=0.2)
++        m = Model(s)
++        self.assertLess(m.tail, m.h)
++        e = Estimator(m, y)
++        c = Controller(m, [100.0, 0.1], 1, terminal=True)
++        u, _ = c.command(0, e.current)
++        y = s.advance(u[0])
++        self.assertEqual(y.reason, "pass_complete")
++        self.assertAlmostEqual(y.theta, m.tail)
++
++    def test_two_insert_engagement(self):
++        from scripts.MPC.phase_control import Model
++        from custom_rl.plants.plate import PlatePlant
++        from custom_rl.plants.phase_simulator import PhaseSimulator
++
++        b = PlatePlant(
++            sensor_points=((0.83, 0.2), (0.83, 0.83), (0.42, 0.2), (0.42, 0.83)),
++            randomize_y0=False,
++            ae_default=50.0,
++            theta0=0.8,
++        )
++        s = PhaseSimulator(b)
++        s.reset(y_cutter=0.2)
++        m = Model(s)
++        self.assertGreaterEqual(m.arcs, 2)
++        lo, hi = s.force.entry_exit_angles(b.ae_default)
++        h = m.h / m.substeps
++        for k in range(s.events):
++            g = m.geometry(k)
++            for i in range(m.substeps):
++                a = (k + i / m.substeps) * m.h
++                expected = np.zeros(2)
++                for j in range(b.N):
++                    start = a + s.force.theta0 + j * s.pitch
++                    for shift in (-2 * np.pi, 0.0, 2 * np.pi):
++                        l, r = max(lo, start + shift), min(hi, start + shift + h)
++                        if r > l:
++                            expected += [(r - l) / h, (np.cos(l) - np.cos(r)) / h]
++                w = g[10 + 2 * m.arcs : -1, i]
++                sine = g[10 : 10 + 2 * m.arcs, i]
++                np.testing.assert_allclose([w.sum(), w @ sine], expected, atol=1e-9)
