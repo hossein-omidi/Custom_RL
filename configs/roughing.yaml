@@ -9,8 +9,9 @@ reward_id: productive
 # plant:
 #   ap_max: 12.0
 reward:
-  productivity_weight: 500.0
-# train:
-#   total_timesteps: 1000000
+  productivity_weight: 2.5
+  pass_rate_weight: 2.5
+train:
+  log_std_init: -2.2  # reduce depth clipping during initial exploration
 # noise:
 #   dynamics_uncertainty_std: 0.001

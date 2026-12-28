@@ -549,7 +549,9 @@ class FaceMilling:
         return float(theta_s), float(theta_e)
 
     def _engaged(self, theta: float, theta_s: float, theta_e: float) -> bool:
-        return bool(theta_s < theta < theta_e)
+        # Identical angle events can round to opposite sides of the open arc
+        # when accumulated at RK nodes versus controller boundaries.
+        return bool(theta_s + self._KINEMATIC_TOL < theta < theta_e - self._KINEMATIC_TOL)
 
     # ============================================================
     # Relative displacement/velocity reconstruction at the cutter point

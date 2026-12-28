@@ -942,6 +942,11 @@ class PlatePlant(ODEPlant):
         # Equivalent uniform depth over the full target pass at nominal radial immersion.
         depth = self._nominal_removed_volume_mm3 / self._pass_volume_per_mm if self._pass_volume_per_mm else 0.0
         info["equivalent_pass_depth_mm"] = depth
+        # Fixed radial immersion. Use the actual fixed depth for finishing.
+        reference_ap = self.ap_max if self.control_ap else self._episode_ap
+        reference_rate = 1000 * self._feed_rate_from_omega(self.omega_max) * reference_ap * self.ae_default
+        if t > 0 and reference_rate > 0:
+            info["pass_mrr_fraction"] = self._nominal_removed_volume_mm3 / (t * reference_rate)
         reference_volume = self._pass_volume_per_mm * self.ap_max
         info["pass_step_volume_fraction"] = self._pass_step_volume_mm3 / reference_volume if reference_volume else 0.0
         info["spindle_phase_rad"] = float(self._spindle_phase_rad)

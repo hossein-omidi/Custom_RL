@@ -130,8 +130,8 @@ def _ae_over_d(ae_mm: float, d_mm: float) -> float:
 def plate_env_kwargs(
     *,
     reward_id: str = "productive",
-    dt: float = 0.002,
-    n_substeps: int = 1,
+    dt: float = 1e-4,
+    n_substeps: int = 10,
     max_episode_steps: int | None = None,
     dynamics_uncertainty_std: float = 0.0,
     randomize_y0: bool = True,

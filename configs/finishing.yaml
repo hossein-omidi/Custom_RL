@@ -7,4 +7,5 @@ plant:
   ap_fixed: 1.0
 # Keep a physically meaningful finishing productivity coefficient.
 reward:
-  productivity_weight: 40.0
+  productivity_weight: 0.2
+  pass_rate_weight: 0.2

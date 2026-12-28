@@ -129,7 +129,7 @@ PPO_LOG_STD_INIT = -1.0
 PPO_ADAM_EPS = 1e-5
 
 # Initial action mean: mid-range spindle speed and a low initial ap in roughing.
-SAFE_AP_FRACTION = 0.15
+SAFE_AP_FRACTION = 0.085
 
 # PPO transitions equal fine environment transitions because controller hold=1.
 DEFAULT_TOTAL_TIMESTEPS = 737_280
@@ -214,7 +214,7 @@ class ControllerSampleTimeWrapper(gym.Wrapper):
             peak_displacement = max(peak_displacement, float(info.get("max_displacement_m", 0.0)))
             terms = info.get("reward_terms", {})
             for key in reward_costs:
-                reward_costs[key] += terms.get(key, 0.0)
+                reward_costs[key] += reward_discount * terms.get(key, 0.0)
             reward_discount *= self.gamma_per_env_step
             if terminated or truncated:
                 break
@@ -238,6 +238,7 @@ def make_registered_plate_env(
     _env_id: str = ENV_ID_ROUGHING,
     _controller_hold_env_steps: int = 1,
     _gamma_per_env_step: float = 1.0,
+    _history_steps: int = 1,
     **env_kwargs: Any,
 ) -> gym.Env:
     """Build the same fine-step plant and controller wrapper in every worker.
@@ -248,11 +249,15 @@ def make_registered_plate_env(
     """
     register_envs()
     env = gym_make_plate(_env_id, **env_kwargs)
-    return ControllerSampleTimeWrapper(
+    controller = ControllerSampleTimeWrapper(
         env, hold_env_steps=int(_controller_hold_env_steps),
         gamma_per_env_step=float(_gamma_per_env_step),
     )
 
+    if _history_steps > 1:
+        from custom_rl.ppo_history import DecisionHistory
+        return DecisionHistory(controller, _history_steps)
+    return controller
 
 
 class ReliabilityEvalCallback(BaseCallback):
@@ -299,10 +304,13 @@ class ReliabilityEvalCallback(BaseCallback):
             "truncation_rate": [], "median_completed_return": [],
             "median_completed_productivity": [], "median_completed_volume_mm3": [],
             "median_progress": [], "mean_max_displacement_m": [],
+            "median_completed_mrr_mm3_s": [], "median_completed_rms_w_m": [],
+            "median_completed_duration_s": [],
         }
         self.episode_csv = self.log_dir / "evaluation_episodes.csv"
         self.history_npz = self.log_dir / "evaluations.npz"
 
+        self.fine_steps = 0
         self.visits = np.zeros(10, dtype=np.int64)
         self.saturated = np.zeros(2 if not finishing else 1, dtype=np.int64)
         self.completed = self.failures = self.timeouts = 0
@@ -313,6 +321,7 @@ class ReliabilityEvalCallback(BaseCallback):
             raise FloatingPointError("Nonfinite PPO transition")
         self.saturated += (np.abs(actions) >= 1).sum(axis=0)
         for done, info in zip(self.locals["dones"], self.locals["infos"]):
+            self.fine_steps += int(info["controller_hold_env_steps"])
             progress = float(info["pass_progress"])
             self.visits[min(9, int(10 * progress))] += 1
             if done:
@@ -374,6 +383,8 @@ class ReliabilityEvalCallback(BaseCallback):
         self.history["median_completed_volume_mm3"].append(metrics["median_completed_volume_mm3"])
         self.history["median_progress"].append(metrics["median_progress"])
         self.history["mean_max_displacement_m"].append(metrics["mean_max_displacement_m"])
+        for key in ("median_completed_mrr_mm3_s", "median_completed_rms_w_m", "median_completed_duration_s"):
+            self.history[key].append(metrics[key] if metrics["completed_episodes"] else np.nan)
         np.savez_compressed(self.history_npz, **{
             key: np.asarray(value, dtype=np.float64) for key, value in self.history.items()
         })
@@ -539,6 +550,10 @@ def _parse_args() -> argparse.Namespace:
         help="Optional unique run folder name. If omitted, a timestamped name is generated.",
     )
 
+    parser.add_argument("--encoder", choices=("mlp", "stack", "gru"), default="mlp")
+    parser.add_argument("--history-steps", type=int, default=None)
+    parser.add_argument("--target-kl", type=float, default=PPO_TARGET_KL)
+    parser.add_argument("--log-std-init", type=float, default=PPO_LOG_STD_INIT)
     parser.add_argument("--total-timesteps", type=int, default=DEFAULT_TOTAL_TIMESTEPS,
                         help="Total PPO/controller transitions across all workers (default 737280 at 1 ms each).")
     parser.add_argument("--n-envs", type=int, default=3)
@@ -613,10 +628,26 @@ def _parse_args() -> argparse.Namespace:
     mode = "finishing" if requested.env_id == ENV_ID_FINISHING else "roughing"
     cfg = _flatten_train_cfg(_load_experiment_config(_SCRIPTS_DIR.parent / "configs" / f"{mode}.yaml"))
     defaults = parser.parse_args(_config_to_train_argv(cfg, argparse.Namespace())[2:])
-    return parser.parse_args(namespace=defaults)
+    base = json.loads(defaults.env_kwargs_json)
+    resolved = parser.parse_args(namespace=defaults)
+    if requested.env_kwargs_json is not None:
+        # A partial direct JSON override must not erase the remaining mode defaults.
+        supplied = json.loads(requested.env_kwargs_json)
+        if not isinstance(supplied, dict):
+            raise ValueError("--env-kwargs-json must decode to an object")
+        resolved.env_kwargs_json = json.dumps({**base, **supplied}, allow_nan=False)
+    return resolved
 
 
 def _resolve_mode_defaults(args: argparse.Namespace) -> None:
+    if args.history_steps is None:
+        args.history_steps = 1 if args.encoder == "mlp" else 40
+    if args.history_steps < 1 or (args.history_steps == 1) != (args.encoder == "mlp"):
+        raise ValueError("Use one observation for mlp and at least two rows for stack/gru")
+    if not np.isfinite([args.target_kl, args.log_std_init]).all() or args.target_kl <= 0:
+        raise ValueError("Expected a positive finite KL target and finite log SD")
+    if not -10 <= args.log_std_init <= 2:
+        raise ValueError("log_std_init outside supported exploration range [-10, 2]")
     if args.reward is None:
         args.reward = "dense" if args.env_id == ENV_ID_FINISHING else "productive"
 
@@ -650,11 +681,6 @@ def _validate_args(args: argparse.Namespace) -> None:
 
     if args.n_envs <= 0:
         raise ValueError("--n-envs must be positive.")
-    if args.vec_env == "dummy" and args.n_envs != 1:
-        raise ValueError(
-            "DummyVecEnv with n_envs > 1 is unsafe for this plant's module-level "
-            "regenerative-force state. Use --vec-env subproc."
-        )
     if os.name == "nt" and args.start_method != "spawn":
         raise ValueError("On Windows, use --start-method spawn.")
     if args.start_method not in mp.get_all_start_methods():
@@ -680,6 +706,8 @@ def _validate_args(args: argparse.Namespace) -> None:
     if not np.isfinite([args.dt, args.learning_rate, args.final_learning_rate,
                         args.clip_range, args.final_clip_range, args.dynamics_uncertainty_std]).all():
         raise ValueError("Nonfinite PPO configuration")
+    if not 0 < args.clip_range < 1:
+        raise ValueError("PPO clip_range must be in (0, 1)")
     if args.dt <= 0.0 or args.n_substeps <= 0 or args.max_episode_steps <= 0:
         raise ValueError("dt, n_substeps and max_episode_steps must all be positive.")
     if args.controller_hold_env_steps <= 0:
@@ -741,6 +769,17 @@ def _build_env_kwargs(args: argparse.Namespace) -> dict[str, Any]:
                 raise ValueError(f"{key} must be a boolean")
         if not extra.get("require_physical_info", True):
             raise ValueError("PPO requires physical sensors")
+        if "pass_rate_weight" in extra:
+            for key in ("pass_rate_weight", "productivity_weight"):
+                if type(extra.get(key)) not in (int, float) or not np.isfinite(extra[key]) or extra[key] < 0:
+                    raise ValueError(f"Invalid economic coefficient {key}")
+        for key in ("N", "m_max", "n_max", "w_limit_grace_steps"):
+            if key in extra and (type(extra[key]) is not int or extra[key] <= 0):
+                raise ValueError(f"{key} must be a positive integer")
+        if extra.get("w_limit_grace_steps", 1) != 1:
+            raise ValueError("Hard PPO displacement safety requires w_limit_grace_steps=1")
+        if "eta_limit" in extra:
+            raise ValueError("eta_limit is inactive. Use the physical w_limit.")
         kwargs.update(extra)
     for key, value in extra.items():
         if isinstance(value, (int, float)) and not np.isfinite(value):
@@ -885,7 +924,8 @@ def _plant_snapshot(plant: Any, env: gym.Env) -> dict[str, Any]:
 def _preflight(args: argparse.Namespace, env_kwargs: dict[str, Any]) -> tuple[dict[str, Any], list[float], float]:
     """Instantiate the real project environment and validate key assumptions."""
     register_envs()
-    probe = gym_make_plate(args.env_id, **env_kwargs)
+    probe = make_registered_plate_env(_env_id=args.env_id, _history_steps=args.history_steps,
+                                      _controller_hold_env_steps=args.controller_hold_env_steps, **env_kwargs)
     try:
         if not isinstance(probe.action_space, gym.spaces.Box):
             raise TypeError(
@@ -914,6 +954,14 @@ def _preflight(args: argparse.Namespace, env_kwargs: dict[str, Any]) -> tuple[di
             raise ValueError("Every action-space upper bound must exceed its lower bound.")
 
         plant = probe.unwrapped.plant
+        for key in ("ae_default", "y0_min", "y0_max", "initial_eta_std", "initial_etad_std", "x_pass_end_tol"):
+            if env_kwargs.get(key) is not None and float(env_kwargs[key]) != getattr(plant, key):
+                raise ValueError(f"Plant would silently change {key}")
+        if not plant.n_sensors or any(not (0 <= x <= plant.L1 and 0 <= y <= plant.L2)
+                                      for x, y in plant.sensor_points):
+            raise ValueError("Need valid measurement locations on the plate")
+        if not 0 <= plant.y_cutter <= plant.L2 or plant.ae_default <= 0:
+            raise ValueError("Expected a milling line on the plate and positive radial immersion")
         tooth_count = max(int(getattr(plant, "N", 1)), 1)
         omega_max = max(float(getattr(plant, "omega_max", 0.0)), 1e-12)
         minimum_tooth_delay = 2.0 * np.pi / (tooth_count * omega_max)
@@ -923,6 +971,14 @@ def _preflight(args: argparse.Namespace, env_kwargs: dict[str, Any]) -> tuple[di
                 f"regenerative delay {minimum_tooth_delay:.6g} s."
             )
 
+        # A cap can be intentional for a smoke test. Never mistake it for full coverage.
+        cap = args.max_episode_steps * args.dt * args.n_substeps
+        slow = plant._pass_feed_end_m / plant._feed_rate_from_omega(plant.omega_min)
+        fast = plant._pass_feed_end_m / plant._feed_rate_from_omega(plant.omega_max)
+        if cap < slow:
+            print(f"WARNING: cap {cap:g} s, nominal pass {fast:g} to {slow:g} s. Check completion coverage.")
+        if args.dt * max(plant.omega_vec) > .3:
+            print("WARNING: fewer than 21 RK4 samples per fastest free cycle. Check timestep convergence.")
         action_dim = int(np.prod(probe.action_space.shape))
         safe_bias = _compute_safe_action_bias(plant, action_dim)
         # This bias is defined for the environment's documented normalized action.
@@ -937,6 +993,8 @@ def _preflight(args: argparse.Namespace, env_kwargs: dict[str, Any]) -> tuple[di
 
         snapshot = _plant_snapshot(plant, probe)
         snapshot["minimum_tooth_delay_s"] = float(minimum_tooth_delay)
+        snapshot["nominal_pass_seconds_fast_slow"] = [fast, slow]
+        snapshot["modal_frequencies_hz"] = (plant.omega_vec / (2*np.pi)).tolist()
         snapshot["environment_step_dt_s"] = float(args.dt * args.n_substeps)
         snapshot["controller_hold_env_steps"] = int(args.controller_hold_env_steps)
         snapshot["controller_sample_time_s"] = float(
@@ -1067,6 +1125,8 @@ def _train_one_seed(
             "randomize_y0": args.randomize_y0,
         },
         "ppo": {
+            "encoder": args.encoder, "history_steps": args.history_steps,
+            "history_span_s": (args.history_steps - 1) * controller_sample_time,
             "learning_rate_initial": args.learning_rate,
             "learning_rate_final": args.final_learning_rate,
             "n_steps": args.n_steps,
@@ -1089,9 +1149,9 @@ def _train_one_seed(
             "ent_coef": PPO_ENT_COEF,
             "vf_coef": PPO_VF_COEF,
             "max_grad_norm": PPO_MAX_GRAD_NORM,
-            "target_kl": PPO_TARGET_KL,
+            "target_kl": args.target_kl,
             "net_arch": {"pi": PPO_NET_ARCH, "vf": PPO_NET_ARCH},
-            "log_std_init": PPO_LOG_STD_INIT,
+            "log_std_init": args.log_std_init,
             "adam_epsilon": PPO_ADAM_EPS,
             "normalize_observations": False,
             "normalize_rewards": False,
@@ -1114,10 +1174,10 @@ def _train_one_seed(
             "checkpoint_selection_metric": (
                 "lexicographic: pass_completion_rate desc, safety_termination_rate asc, "
                 "truncation_rate asc, "
-                + ("median_completed_rms_w_m asc, median_completed_duration_s asc, "
-                   if args.env_id == ENV_ID_FINISHING else
-                   "median_completed_volume_mm3 desc, median_completed_mrr_mm3_s desc, ")
-                + "mean_max_displacement_m asc, median_progress desc, mean_return desc"
+                + "median_completed_return desc, median_completed_mrr_mm3_s desc, "
+                + ("median_completed_rms_w_m asc, " if args.env_id == ENV_ID_FINISHING
+                   else "median_completed_volume_mm3 desc, ")
+                + "median_progress desc, mean_max_displacement_m asc, mean_return desc"
             ),
             "cross_seed_note": (
                 "Checkpoint selection replays the same fixed evaluation seed set "
@@ -1155,6 +1215,7 @@ def _train_one_seed(
 
     worker_env_kwargs = {
         **env_kwargs,
+        "_history_steps": args.history_steps,
         "_env_id": args.env_id,
         "_controller_hold_env_steps": args.controller_hold_env_steps,
         "_gamma_per_env_step": gamma_per_env_step,
@@ -1164,10 +1225,7 @@ def _train_one_seed(
     train_vec_cls = SubprocVecEnv if args.vec_env == "subproc" else DummyVecEnv
     train_vec_kwargs = start_kwargs if train_vec_cls is SubprocVecEnv else None
 
-    # Use a separate subprocess for evaluation even when training uses
-    # DummyVecEnv. This isolates evaluation from the plant's module-level
-    # regenerative-force state and prevents evaluation rollouts contaminating
-    # a single-process training environment.
+    # Histories and RNG streams belong to each plant. Evaluation has one worker.
     env = make_vec_env(
         env_id=make_registered_plate_env,
         n_envs=args.n_envs,
@@ -1181,8 +1239,7 @@ def _train_one_seed(
         env_id=make_registered_plate_env,
         n_envs=1,
         seed=callback_eval_seed,
-        vec_env_cls=SubprocVecEnv,
-        vec_env_kwargs=start_kwargs,
+        vec_env_cls=DummyVecEnv,
         env_kwargs=worker_env_kwargs,
     )
 
@@ -1203,10 +1260,14 @@ def _train_one_seed(
 
     policy_kwargs = {
         "net_arch": {"pi": PPO_NET_ARCH, "vf": PPO_NET_ARCH},
-        "log_std_init": PPO_LOG_STD_INIT,
+        "log_std_init": args.log_std_init,
         "ortho_init": True,
         "optimizer_kwargs": {"eps": PPO_ADAM_EPS},
     }
+
+    if args.encoder == "gru":
+        from custom_rl.ppo_history import WindowGRU
+        policy_kwargs["features_extractor_class"] = WindowGRU
 
     model = PPO(
         policy="MlpPolicy",
@@ -1223,7 +1284,7 @@ def _train_one_seed(
         ent_coef=PPO_ENT_COEF,
         vf_coef=PPO_VF_COEF,
         max_grad_norm=PPO_MAX_GRAD_NORM,
-        target_kl=PPO_TARGET_KL,
+        target_kl=args.target_kl,
         policy_kwargs=policy_kwargs,
         tensorboard_log=str(seed_log_dir / "tensorboard"),
         verbose=1,
@@ -1238,7 +1299,7 @@ def _train_one_seed(
     print(
         f"PPO: lr={args.learning_rate:g}->{args.final_learning_rate:g}, "
         f"gamma={args.gamma}, GAE={args.gae_lambda}, "
-        f"clip={args.clip_range:g}->{args.final_clip_range:g}, target_kl={PPO_TARGET_KL}"
+        f"clip={args.clip_range:g}->{args.final_clip_range:g}, target_kl={args.target_kl}"
     )
     print(f"Output models: {model_root}; logs: {seed_log_dir}")
 
@@ -1283,9 +1344,7 @@ def _train_one_seed(
             "status": "completed",
             "timesteps_reported_by_model": int(model.num_timesteps),
             "controller_transitions_reported": int(model.num_timesteps),
-            "environment_transitions_reported": int(
-                model.num_timesteps * args.controller_hold_env_steps
-            ),
+            "environment_transitions_reported": eval_callback.fine_steps,
             "controller_sample_time_s": float(controller_sample_time),
             "best_mean_eval_reward": (
                 float(eval_callback.best_metrics["mean_return"])
@@ -1327,7 +1386,7 @@ def main() -> int:
     rollout_size = args.n_steps * args.n_envs
     control_dt = args.dt * args.n_substeps
     print("\n========== PPO PREFLIGHT: PASS ==========")
-    print(f"Environment: {args.env_id}; reward: {args.reward}")
+    print(f"Environment: {args.env_id}; reward: {args.reward}; encoder={args.encoder}, rows={args.history_steps}")
     print(
         f"RK4: dt={args.dt:g} s x {args.n_substeps}; "
         f"environment/safety step={control_dt:g} s"
@@ -1354,7 +1413,7 @@ def main() -> int:
         print(f"Fixed axial depth: {plant_snapshot['ap_fixed']:g} mm")
     else:
         print(f"Axial-depth action range: {plant_snapshot['ap_min']:g}-{plant_snapshot['ap_max']:g} mm")
-    print(f"PPO gamma={args.gamma:.8f}; GAE lambda={args.gae_lambda:.8f}; log_std_init={PPO_LOG_STD_INIT}")
+    print(f"PPO gamma={args.gamma:.8f}; GAE lambda={args.gae_lambda:.8f}; log_std_init={args.log_std_init}")
     print("Observation/reward normalization: OFF (raw observations; no VecNormalize)")
     if "running_reward_scale" in env_kwargs:
         print(
@@ -1401,7 +1460,7 @@ def main() -> int:
             "clip_range_final": args.final_clip_range,
             "ent_coef": PPO_ENT_COEF,
             "vf_coef": PPO_VF_COEF,
-            "target_kl": PPO_TARGET_KL,
+            "target_kl": args.target_kl,
             "net_arch": PPO_NET_ARCH,
             "safe_action_bias": safe_bias,
         },

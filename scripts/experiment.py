@@ -100,7 +100,7 @@ def _load_experiment_config(path: Path, *, _stack: tuple[Path, ...] = ()) -> dic
 _TIMING = set("dt n_substeps controller_hold_env_steps max_episode_steps".split())
 _TRAIN = set(("total_timesteps n_envs vec_env start_method device progress_bar learning_rate "
               "final_learning_rate n_steps batch_size n_epochs gamma gae_lambda clip_range "
-              "final_clip_range n_eval_episodes eval_freq checkpoint_freq callback_eval_seed").split())
+              "encoder history_steps target_kl log_std_init final_clip_range n_eval_episodes eval_freq checkpoint_freq callback_eval_seed").split())
 
 
 def _check_eval(values):
@@ -110,6 +110,9 @@ def _check_eval(values):
         if key in {"overwrite", "prefer_final"}:
             if type(value) is not bool:
                 raise ValueError(f"Expected boolean evaluation.{key}")
+        elif key == "trace_scenarios":
+            if type(value) is not int or value < 0:
+                raise ValueError("evaluation.trace_scenarios must be a nonnegative integer")
         elif key not in {"n_episodes", "n_mc", "evaluation_seed"} or type(value) is not int or value < int(key != "evaluation_seed"):
             raise ValueError(f"Unknown or invalid evaluation.{key}")
 
@@ -208,6 +211,7 @@ def _config_to_train_argv(cfg: dict[str, Any], overrides: argparse.Namespace) ->
         "ap_fixed",
         "output_root",
         "run_name",
+        "encoder", "history_steps", "target_kl", "log_std_init",
         "total_timesteps",
         "n_envs",
         "vec_env",
@@ -281,6 +285,8 @@ def _config_to_train_argv(cfg: dict[str, Any], overrides: argparse.Namespace) ->
     add_opt("--ap-fixed", "ap_fixed", condition=is_finishing)
     add_opt("--output-root", "output_root")
     add_opt("--run-name", "run_name")
+    for name in ("encoder", "history_steps", "target_kl", "log_std_init"):
+        add_opt("--" + name.replace("_", "-"), name)
     add_opt("--total-timesteps", "total_timesteps")
     add_opt("--n-envs", "n_envs")
     add_opt("--vec-env", "vec_env")
@@ -316,13 +322,15 @@ def _config_to_train_argv(cfg: dict[str, Any], overrides: argparse.Namespace) ->
 def _find_new_run_dir(output_root: Path, before: set[Path]) -> Path:
     after = {p.resolve() for p in list_runs(output_root)}
     created = sorted(after - before, key=lambda p: p.stat().st_mtime, reverse=True)
+    if len(created) > 1:
+        raise RuntimeError("Ambiguous simultaneous runs. Use a dedicated output root.")
     if created:
         return created[0]
     # Fallback: LATEST pointer written by the trainer
     from run_paths import read_latest_pointer
 
     pointed = read_latest_pointer(output_root)
-    if pointed is not None:
+    if pointed is not None and pointed.resolve() not in before:
         return pointed
     raise FileNotFoundError(
         f"Training finished but no new run directory was found under {output_root}."
@@ -350,6 +358,7 @@ def cmd_train(args: argparse.Namespace) -> int:
         return 0
 
     run_dir = _find_new_run_dir(output_root, before)
+    args.trained_run_dir = run_dir
     write_latest_pointer(run_dir, output_root)
     frozen = dict(cfg)
     # Training_config.json remains authoritative; this records the actual CLI
@@ -377,6 +386,8 @@ def _eval_settings_from_run(run_dir: Path, cfg_eval: dict[str, Any]) -> list[str
         str(int(cfg_eval.get("n_mc", 5))),
     ]
     _check_eval(cfg_eval)
+    if "trace_scenarios" in cfg_eval:
+        argv.extend(["--trace-scenarios", str(cfg_eval["trace_scenarios"])])
     if "evaluation_seed" in cfg_eval:
         argv.extend(["--evaluation-seed", str(cfg_eval["evaluation_seed"])])
     if cfg_eval.get("overwrite", True):
@@ -582,8 +593,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         return rc
 
     output_root = _resolve_output_root(args.output_root)
-    # Prefer LATEST written by train
-    run_dir = resolve_run_dir(run="latest", output_root=output_root)
+    run_dir = args.trained_run_dir
 
     # Re-bind eval/plot to this run
     eval_args = argparse.Namespace(
@@ -614,9 +624,6 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"  evaluation  : {evaluation_dir(run_dir)}")
     print(f"  plots       : {plots_dir(run_dir)}")
     print(f"TensorBoard   : tensorboard --logdir \"{logs_dir(run_dir)}\"")
-    print("Optional NMPC comparison:")
-    print(f'  python scripts/experiment.py mpc --run-dir "{run_dir}"')
-    print(f'  python scripts/experiment.py compare --run-dir "{run_dir}"')
     return 0
 
 
@@ -658,6 +665,10 @@ def _add_train_override_args(parser: argparse.ArgumentParser) -> None:
                         choices=["dense", "productive"])
     parser.add_argument("--ap-max", type=float, default=None)
     parser.add_argument("--ap-fixed", type=float, default=None, help="Finishing-only: constant training depth [mm].")
+    parser.add_argument("--encoder", choices=("mlp", "stack", "gru"))
+    parser.add_argument("--history-steps", type=int)
+    parser.add_argument("--target-kl", type=float)
+    parser.add_argument("--log-std-init", type=float)
     parser.add_argument("--total-timesteps", type=int, default=None)
     parser.add_argument("--n-envs", type=int, default=None)
     parser.add_argument("--vec-env", choices=["subproc", "dummy"], default=None)

@@ -88,6 +88,16 @@ class ODEControlEnv(gym.Env):
             if not 0 < self.dt < owned.min_delay:
                 raise ValueError("Invalid timestep for regenerative delay")
 
+        if owned is not None and hasattr(plant, "omega_vec"):
+            # Necessary free-mode check only. Nonlinear cutting still needs refinement.
+            zeta = np.asarray(plant.zeta_vec)
+            z = self.dt * plant.omega_vec * (-zeta + np.sqrt(zeta**2 - 1 + 0j))
+            z2 = -2 * self.dt * plant.omega_vec * zeta - z
+            poles = np.r_[z, z2]
+            amp = np.abs(np.polynomial.polynomial.polyval(poles, [1, 1, .5, 1/6, 1/24]))
+            if not np.isfinite(amp).all() or np.max(amp) > 1 + 1e-12:
+                raise ValueError("RK4 unstable for retained free modes. Reduce dt.")
+
         if not np.isfinite(self.process_noise_std) or self.process_noise_std < 0.0:
             raise ValueError("process_noise_std must be finite and non-negative.")
         if not np.isfinite(self.obs_noise_std) or self.obs_noise_std < 0.0:
@@ -276,7 +286,7 @@ class ODEControlEnv(gym.Env):
             accepted_callback=callback,
         )
 
-        self._t += self._step_dt
+        self._t = (self._step_count + 1) * self._step_dt
 
         # Optional process noise. If used, synchronize the last accepted history
         # state so the regenerative model sees the same state as the environment.

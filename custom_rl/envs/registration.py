@@ -256,6 +256,7 @@ def make_plate_env(**kwargs: Any) -> ODEControlEnv:
     }
 
     reward_keys = {
+        "pass_rate_weight",
         "w_weight",
         "wdot_weight",
         "eta_weight",

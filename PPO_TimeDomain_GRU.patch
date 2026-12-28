@@ -1,0 +1,1533 @@
+diff --git a/PPO_VALIDATION.md b/PPO_VALIDATION.md
+index 7240488cb185f3d52b735c7027502841cfdd6389..0afcb2317f39c0554a6015c568b02b3b0d19e525 100644
+--- a/PPO_VALIDATION.md
++++ b/PPO_VALIDATION.md
+@@ -1,79 +1,93 @@
+-# PPO pilot and acceptance checks
++# Time-domain PPO validation
+ 
+-Use a fresh run directory. The reward and random streams changed. Keep old
+-checkpoints and trajectories separate. From the repository root, install the
+-project and its test dependencies in your environment.
++Start in the repository root with a fresh run name. Use the two mode YAMLs with
++`scripts/experiment.py` or the unified trainer. The registered environment alone
++retains legacy reward defaults for old checkpoints. The exact settings of each
++new run live in `logs/seed_N/training_config.json`. Retrain for the revised reward.
++Keep older runs separate because reward units and boundary handling changed.
++
++## Preflight and short tests
+ 
+ ```bash
+ python -m pip install -e ".[dev]"
+-python -m pytest -q tests/test_env_checker.py tests/test_ppo_controller_cadence.py tests/test_pipeline_contracts.py tests/test_ppo_package_contract.py
+-python scripts/check_ppo_resolution.py --steps 128 --seed 42 --line 0.2
++python -m pytest -q tests/test_env_checker.py tests/test_pipeline_contracts.py tests/test_ppo_controller_cadence.py tests/test_ppo_package_contract.py tests/test_ppo_sweep.py tests/test_sweep_analysis.py tests/test_ppo_economics_history.py verification/test_integrated_plate.py verification/test_open_loop_response.py
++python scripts/check_ppo_resolution.py --steps 128 --line 0.2
++python scripts/check_ppo_resolution.py --mode roughing --rpm 2000 --depth 6 --steps 200
+ python scripts/experiment.py train --config configs/roughing.yaml --preflight-only
+-python scripts/experiment.py train --config configs/finishing.yaml --preflight-only
++python scripts/experiment.py train --config configs/finishing.yaml --encoder gru --preflight-only
++python scripts/experiment.py run --config configs/roughing.yaml --run-name smoke_r --encoder mlp --vec-env dummy --n-envs 2 --n-steps 64 --batch-size 32 --n-epochs 2 --total-timesteps 256 --max-episode-steps 64 --n-eval-episodes 1 --n-episodes 1 --n-mc 2
++python scripts/experiment.py run --config configs/finishing.yaml --run-name smoke_f --encoder gru --vec-env dummy --n-envs 2 --n-steps 64 --batch-size 32 --n-epochs 2 --total-timesteps 256 --max-episode-steps 64 --n-eval-episodes 1 --n-episodes 1 --n-mc 2
+ ```
+ 
+-The direct trainer resolves mode YAML defaults. Explicit CLI values take
+-precedence. Use the per-seed training_config.json environment kwargs to
+-reconstruct a run. Use the experiment launcher for YAML overrides. Keep
+-one mode per experiment. The direct trainer still defaults to one seed.
++The 64 ms cap tests administrative timeout handling. Omit it for every physical
++experiment. Vary RPM, depth, seed and line in the resolution check. The finest
++25 µs result is a numerical reference with its own error. Compare failure
++decisions as well as sensor RMSE on the shared interval.
++
++## Reward and modes
+ 
+-## Reward and resolution
++For constant radial immersion, nominal volume increment equals immersion times
++depth times in-pass travel in mm. Roughing divides by the reference volume at
++12 mm, finishing by the volume at its actual fixed depth. A vibration gate
++multiplies each fraction. The continuous costs use sensor mean squares
++integrated at accepted RK nodes and a quadratic normalized speed proxy.
++A negative alive term charges elapsed time. A qualified completion adds one
++plus pass_rate_weight times total nominal volume divided by total elapsed time
++and reference MRR at maximum speed and reference depth. The two productivity
++coefficients are 2.5 each in roughing and 0.2 each in finishing. With the
++default 900 mm pass, a safe 1 mm constant cut at 4000 rpm without vibration
++would earn about 1.357 and 1.340 respectively before discounting.
+ 
+-For a nominal 900 mm pass with four inserts, 0.20 mm/tooth and 4000 rpm,
+-duration is 16.875 s. At 1 ms cadence, the undiscounted speed charge is
+-16875 times the weight divided by 24. Weights 2, 0.005 and 0 cost 1406.25,
+-3.515625 and 0. Ideal productivity before terminal bonus is 41.667 for
+-1 mm roughing and 40 for 1 mm finishing. Zero is the baseline because no
+-energy model is calibrated. At fixed depth the roughing volume term alone
+-does not distinguish equal-volume passes with different durations.
+-For a trained ablation, create separate mode YAML overrides with
+-`extends: roughing.yaml` or `extends: finishing.yaml` and only change
+-`reward.omega_cost_weight`. Repeat the same seeds, validation set and budget.
+-Compare held-out completion, safety, RMS, nominal MRR and command variation.
++The roughing quota is a 0.5 mm equivalent mean depth. Zero cutting over the
++pass fails. A local minimum depth requires an explicit positive plant.ap_min.
++Finishing controls only speed at a fixed 1 mm. The 3 mm displacement threshold
++applies to both configured sensors at accepted nodes. No inter-sample or
++whole-plate bound is implied. Treat the outputs as nominal swept volume, not
++a reconstruction of actual chip volume. Check the assumed spindle and depth
++command bandwidth before making any claim about machining hardware.
+ 
+-Sensor mean square averages squared physical sensors at each accepted node,
+-then integrates by the composite trapezoid rule over one environment step
+-and divides by elapsed time. The gate uses raw RMS. Clipping affects only
+-the quadratic costs. Safety checks the greatest absolute sampled displacement
+-including the initial and final states, with the configured interval grace.
+-An optional process impulse occurs after quadrature and enters the next
+-interval. Peaks between accepted nodes can be missed.
++## Full horizon and encoder comparison
+ 
+-The resolution script compares 250, 100 and 50 microseconds under matched
+-input and noise at a fixed 1 ms cadence. The default 128 ms pilot at 1 mm
+-gives sensor RMSE against 50 microseconds of about 1.81 and 1.23 micrometres
+-respectively. Both modes use the same physical depth in this check. Repeat at
+-different lines, speeds, depths and near the safety boundary before declaring
+-convergence. A finer simulation is a reference with its own discretization error.
++```bash
++python scripts/experiment.py train --config configs/roughing.yaml --run-name pilot_r --total-timesteps 49152 --n-eval-episodes 2 --eval-freq 24576
++python scripts/experiment.py train --config configs/finishing.yaml --run-name pilot_f --total-timesteps 49152 --n-eval-episodes 2 --eval-freq 24576
++```
+ 
+-## Training evidence
++Inspect initial_coverage.json, training_coverage.json, evaluation_episodes.csv
++and TensorBoard under each seed. Look for late-pass visits, safety failures,
++zero-depth saturation, clipped actions, KL, clip fraction and value fit. A pilot
++with no completed passes provides no evidence of full-pass performance.
++Increase the pilot budget or investigate failed trajectories before scaling up.
+ 
+-Start with a pilot. Keep the nominal episode cap for coverage assessment.
+-Inspect initial_coverage.json and training_coverage.json per seed. The counts
+-refer to controller transitions by end-of-transition progress decile. Examine
+-saturation, early failures, and completed passes. A zero late bin rules out
+-full coverage. Nonzero bins alone cannot establish adequate experience.
+-At the nominal initial depth mean of -0.7 and log SD of -1, about 20.7 percent
+-of Gaussian depth samples fall below -1 before clipping. Check this empirically
+-before tuning exploration. Clip range and target KL are separate PPO settings.
++Nominal mlp uses one observation. Both stack and gru default to 40 rows, each
++containing the existing observation, previous normalized command and validity
++flag. At 1 ms the observed span is 39 ms. Set --history-steps for an ablation.
++The shared bias-free 32-unit GRU starts from zero for each window. The final
++hidden vector and the latest row feed both heads. SB3 PPO retains its usual
++rollout buffer. Never carry the hidden vector through shuffled minibatches.
+ 
+-For independent training runs after pilot acceptance, for example
++Example matched study after pilot acceptance, using a fresh run for each model
+ 
+ ```bash
+-python scripts/experiment.py run --config configs/roughing.yaml --seeds 0 1 2
+-python scripts/experiment.py run --config configs/finishing.yaml --seeds 0 1 2
++python scripts/experiment.py run --config configs/roughing.yaml --run-name r_mlp --encoder mlp --seeds 0 1 2
++python scripts/experiment.py run --config configs/roughing.yaml --run-name r_stack --encoder stack --seeds 0 1 2
++python scripts/experiment.py run --config configs/roughing.yaml --run-name r_gru --encoder gru --seeds 0 1 2
++python scripts/compare_ppo_encoders.py runs/ppo/r_mlp runs/ppo/r_stack runs/ppo/r_gru --out runs/ppo/paired_r
+ ```
+ 
+-The evaluation seed selects operating lines. Each scenario and replica selects
+-one reset stream shared across policies. Initial perturbations, acceleration,
+-process noise and observation noise use separate streams. Material properties
+-and geometry remain fixed. Repeated sampling does not validate their accuracy.
++Repeat independently with finishing.yaml and unique finishing run names.
++For large studies set evaluation.trace_scenarios to 1 in an inherited YAML
++to retain full trajectories for just the first scenario and terminal samples
++for others. Every trial contributes all steps to physical summary statistics.
++The default retains every trajectory and can require substantial memory.
+ 
+-Report the completion, safety, unproductive and timeout counts over all trials.
+-Trajectory bands are conditional on available runs. SD uses divisor n-1 and
+-is undefined at n=1. Use interval RMS for physical comparisons since signed
+-signals can cancel. Compute a mean over replicas for each scenario, then an
+-equal-weight mean across scenarios for each trained policy. Report individual
+-seed means and their sample SD. Do not treat paired replicas as independent
+-trained policies. Five lines by five replicas is a pilot design. Increase lines
+-or replicas based on the observed uncertainty of the intended paper metric.
++Post-training data and figures are in evaluation/ and plots/ under each run.
++Recreate figures with python scripts/experiment.py plot --run-dir runs/ppo/r_mlp.
++Use separate directories when changing the evaluated conditions. The default
++overwrite setting replaces an existing evaluation. Monte Carlo bands describe
++available replicas of a single scenario. Sample SD is undefined at n=1.
++Report failures alongside RMS and nominal MRR. Qualified MRR scores an
++incomplete pass as zero. It is a performance score, distinct from observed MRR.
++Compare equally weighted scenario means within each policy, then summarize
++paired differences across independent training seeds. Repeatability of the
++simulator does not establish validity of material and cutting parameters.
+diff --git a/configs/base.yaml b/configs/base.yaml
+index 8bbf9e86b34906905bcec82cd516d898c56dc8b7..9983d3c704f4a3c43cc9a01818f346b4c8498891 100644
+--- a/configs/base.yaml
++++ b/configs/base.yaml
+@@ -47,27 +47,28 @@ noise:
+   randomize_y0: true
+ 
+ # ---------------------------------------------------------------------------
+-# Reward gains / weights (propagated into trainer AND MPC)
++# PPO reward. All contributions scaled by 1/200 vs original study units
++# (terminal amounts, production coefficients and running multiplier).
+ # Mode files may override productivity_weight etc.
+ # ---------------------------------------------------------------------------
+ reward:
+-  w_weight: 0.4
++  w_weight: 0.15
+   wdot_weight: 0.02
+   w_scale: 1.5e-3
+   wdot_scale: 1.0
+   action_weight: 0.0
+   negative_ap_weight: 2.0
+   ap_action_weight: 0.0
+-  alive_bonus: 0.0
++  alive_bonus: -0.012  # -0.0025 reward/s after scaling at 1 ms
+   require_physical_info: true
+   w_clip: null
+   wdot_clip: null
+   ap_productive_target: 0.5
+   include_ae_in_productivity: true
+-  omega_cost_weight: 0.0  # ablate against 0.005 and legacy 2.0
+-  termination_penalty: 1000
+-  truncation_penalty: 425
+-  pass_completion_bonus: 200
++  omega_cost_weight: 0.005  # dimensionless speed proxy, not electrical energy
++  termination_penalty: 5.0
++  truncation_penalty: 2.125
++  pass_completion_bonus: 1.0
+   failure_progress_penalty_weight: 1.0
+   productivity_gate_enabled: true
+   productivity_w_gate: 1.5e-3
+@@ -75,7 +76,7 @@ reward:
+   productivity_wdot_gate_weight: 0.05
+   productivity_gate_power: 2.0
+   productivity_gate_min: 0.1
+-  running_reward_scale: 0.041666666666666664   # 1/24
++  running_reward_scale: 0.00020833333333333335   # 1/(24*200)
+ 
+ # ---------------------------------------------------------------------------
+ # PPO / training hyperparameters
+@@ -92,6 +93,9 @@ train:
+   n_steps: 4096
+   batch_size: 512
+   n_epochs: 8
++  encoder: mlp  # mlp, stack, gru
++  target_kl: 0.02
++  log_std_init: -1.0
+   gamma: null                 # null => preserve 1 ms physical horizon
+   gae_lambda: null
+   clip_range: 0.20
+diff --git a/configs/finishing.yaml b/configs/finishing.yaml
+index 126ac22e2250cbbedc81bcac3e23a2b0e096cc55..374636fcf2aba668f7120b680347d406b24f119f 100644
+--- a/configs/finishing.yaml
++++ b/configs/finishing.yaml
+@@ -7,4 +7,5 @@ plant:
+   ap_fixed: 1.0
+ # Keep a physically meaningful finishing productivity coefficient.
+ reward:
+-  productivity_weight: 40.0
++  productivity_weight: 0.2
++  pass_rate_weight: 0.2
+diff --git a/configs/roughing.yaml b/configs/roughing.yaml
+index 7bfc2f451775f53012cc9698d2e5383a5a010ebb..19ab5da2decd63fc66050631ad2a9a07ccddab0b 100644
+--- a/configs/roughing.yaml
++++ b/configs/roughing.yaml
+@@ -9,8 +9,9 @@ reward_id: productive
+ # plant:
+ #   ap_max: 12.0
+ reward:
+-  productivity_weight: 500.0
+-# train:
+-#   total_timesteps: 1000000
++  productivity_weight: 2.5
++  pass_rate_weight: 2.5
++train:
++  log_std_init: -2.2  # reduce depth clipping during initial exploration
+ # noise:
+ #   dynamics_uncertainty_std: 0.001
+diff --git a/custom_rl/envs/ode_control_env.py b/custom_rl/envs/ode_control_env.py
+index 618e80fe3ffd086f5668ade6e44c41f797edd4b5..e034af0023e5f6188203f853f139c81ca6b5b73b 100644
+--- a/custom_rl/envs/ode_control_env.py
++++ b/custom_rl/envs/ode_control_env.py
+@@ -88,6 +88,16 @@ class ODEControlEnv(gym.Env):
+             if not 0 < self.dt < owned.min_delay:
+                 raise ValueError("Invalid timestep for regenerative delay")
+ 
++        if owned is not None and hasattr(plant, "omega_vec"):
++            # Necessary free-mode check only. Nonlinear cutting still needs refinement.
++            zeta = np.asarray(plant.zeta_vec)
++            z = self.dt * plant.omega_vec * (-zeta + np.sqrt(zeta**2 - 1 + 0j))
++            z2 = -2 * self.dt * plant.omega_vec * zeta - z
++            poles = np.r_[z, z2]
++            amp = np.abs(np.polynomial.polynomial.polyval(poles, [1, 1, .5, 1/6, 1/24]))
++            if not np.isfinite(amp).all() or np.max(amp) > 1 + 1e-12:
++                raise ValueError("RK4 unstable for retained free modes. Reduce dt.")
++
+         if not np.isfinite(self.process_noise_std) or self.process_noise_std < 0.0:
+             raise ValueError("process_noise_std must be finite and non-negative.")
+         if not np.isfinite(self.obs_noise_std) or self.obs_noise_std < 0.0:
+@@ -276,7 +286,7 @@ class ODEControlEnv(gym.Env):
+             accepted_callback=callback,
+         )
+ 
+-        self._t += self._step_dt
++        self._t = (self._step_count + 1) * self._step_dt
+ 
+         # Optional process noise. If used, synchronize the last accepted history
+         # state so the regenerative model sees the same state as the environment.
+diff --git a/custom_rl/envs/registration.py b/custom_rl/envs/registration.py
+index 3fa33c8a6cb138c8d9534a4b70c26e93b4537463..eea30bccc22487a93f9afe7e19f6e63f84848f80 100644
+--- a/custom_rl/envs/registration.py
++++ b/custom_rl/envs/registration.py
+@@ -256,6 +256,7 @@ def make_plate_env(**kwargs: Any) -> ODEControlEnv:
+     }
+ 
+     reward_keys = {
++        "pass_rate_weight",
+         "w_weight",
+         "wdot_weight",
+         "eta_weight",
+diff --git a/custom_rl/eval/pipeline.py b/custom_rl/eval/pipeline.py
+index 237b7bd480009c76a9c347d617ce1912e635a766..7bc74955ba2b8eda6463a8dc50add173b04a60a2 100644
+--- a/custom_rl/eval/pipeline.py
++++ b/custom_rl/eval/pipeline.py
+@@ -130,8 +130,8 @@ def _ae_over_d(ae_mm: float, d_mm: float) -> float:
+ def plate_env_kwargs(
+     *,
+     reward_id: str = "productive",
+-    dt: float = 0.002,
+-    n_substeps: int = 1,
++    dt: float = 1e-4,
++    n_substeps: int = 10,
+     max_episode_steps: int | None = None,
+     dynamics_uncertainty_std: float = 0.0,
+     randomize_y0: bool = True,
+diff --git a/custom_rl/plants/f_nonlinear2_face_milling.py b/custom_rl/plants/f_nonlinear2_face_milling.py
+index 6e4d050caa89810466ee169198fb1984ff9dc30f..412f9566e99c55479ac0fc0455fffe637678a2a2 100644
+--- a/custom_rl/plants/f_nonlinear2_face_milling.py
++++ b/custom_rl/plants/f_nonlinear2_face_milling.py
+@@ -549,7 +549,9 @@ class FaceMilling:
+         return float(theta_s), float(theta_e)
+ 
+     def _engaged(self, theta: float, theta_s: float, theta_e: float) -> bool:
+-        return bool(theta_s < theta < theta_e)
++        # Identical angle events can round to opposite sides of the open arc
++        # when accumulated at RK nodes versus controller boundaries.
++        return bool(theta_s + self._KINEMATIC_TOL < theta < theta_e - self._KINEMATIC_TOL)
+ 
+     # ============================================================
+     # Relative displacement/velocity reconstruction at the cutter point
+diff --git a/custom_rl/plants/plate.py b/custom_rl/plants/plate.py
+index 0e1f2085c5cbd5d207544417d8619c5a0636c8d4..a08ea044521b5175318f9416e508a06b74803f25 100644
+--- a/custom_rl/plants/plate.py
++++ b/custom_rl/plants/plate.py
+@@ -942,6 +942,11 @@ class PlatePlant(ODEPlant):
+         # Equivalent uniform depth over the full target pass at nominal radial immersion.
+         depth = self._nominal_removed_volume_mm3 / self._pass_volume_per_mm if self._pass_volume_per_mm else 0.0
+         info["equivalent_pass_depth_mm"] = depth
++        # Fixed radial immersion. Use the actual fixed depth for finishing.
++        reference_ap = self.ap_max if self.control_ap else self._episode_ap
++        reference_rate = 1000 * self._feed_rate_from_omega(self.omega_max) * reference_ap * self.ae_default
++        if t > 0 and reference_rate > 0:
++            info["pass_mrr_fraction"] = self._nominal_removed_volume_mm3 / (t * reference_rate)
+         reference_volume = self._pass_volume_per_mm * self.ap_max
+         info["pass_step_volume_fraction"] = self._pass_step_volume_mm3 / reference_volume if reference_volume else 0.0
+         info["spindle_phase_rad"] = float(self._spindle_phase_rad)
+diff --git a/custom_rl/ppo_history.py b/custom_rl/ppo_history.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..9ed409f0ef1ac5330ad406c2891f7b321b4de1c1
+--- /dev/null
++++ b/custom_rl/ppo_history.py
+@@ -0,0 +1,57 @@
++"""Causal, fixed-window encoders for ordinary SB3 PPO. One row per decision."""
++import gymnasium as gym
++import numpy as np
++import torch
++from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
++
++
++class DecisionHistory(gym.Wrapper):
++    """Stack [current observation, preceding applied action, valid row].
++
++    Training wraps the controller. Offline replay steps the raw environment,
++    so only commits a row every stride steps (or at an early episode end).
++    """
++
++    def __init__(self, env, length, stride=1):
++        super().__init__(env)
++        if length < 2 or stride < 1:
++            raise ValueError("Invalid history length or decision stride")
++        self.stride = stride
++        obs, act = env.observation_space, env.action_space
++        lo = np.minimum(np.r_[obs.low, act.low, 0], 0).astype(np.float32)
++        hi = np.maximum(np.r_[obs.high, act.high, 1], 0).astype(np.float32)
++        self.observation_space = gym.spaces.Box(
++            np.tile(lo, (length, 1)), np.tile(hi, (length, 1)), dtype=np.float32)
++        self.window = np.zeros(self.observation_space.shape, np.float32)
++
++    def reset(self, **kwargs):
++        self.raw_obs, info = self.env.reset(**kwargs)
++        self.count = 0
++        self.window.fill(0)
++        self.window[-1, :len(self.raw_obs)] = self.raw_obs
++        self.window[-1, -1] = 1
++        return self.window.copy(), info
++
++    def step(self, action):
++        self.raw_obs, reward, done, cap, info = self.env.step(action)
++        self.count += 1
++        # Intermediate samples are visible for diagnostics but never enter memory.
++        out = np.roll(self.window, -1, axis=0)
++        out[-1] = np.r_[self.raw_obs, np.clip(action, self.action_space.low, self.action_space.high), 1]
++        if self.count % self.stride == 0 or done or cap:
++            self.window[:] = out
++        return out, reward, done, cap, info
++
++
++class WindowGRU(BaseFeaturesExtractor):
++    """Shared actor/value features. Every minibatch item contains its own past."""
++
++    def __init__(self, observation_space, hidden_size=32):
++        width = observation_space.shape[-1]
++        super().__init__(observation_space, features_dim=width + hidden_size)
++        # Bias-free recurrence keeps the hidden state exactly zero on left padding.
++        self.gru = torch.nn.GRU(width, hidden_size, batch_first=True, bias=False)
++
++    def forward(self, observations):
++        _, hidden = self.gru(observations)
++        return torch.cat((observations[:, -1], hidden[-1]), dim=-1)
+diff --git a/custom_rl/rewards/plate_rewards.py b/custom_rl/rewards/plate_rewards.py
+index 70e6a423a31f3890740726075372be39dd79de46..cd7e5d0c741fadfdd37590f502e731e78bca65c0 100644
+--- a/custom_rl/rewards/plate_rewards.py
++++ b/custom_rl/rewards/plate_rewards.py
+@@ -250,8 +250,8 @@ def _validate_reward_numbers(reward):
+ class DenseProductivePlateReward:
+     """Reward accepted cutting progress and penalize measured vibration.
+ 
+-    Roughing credits normalized swept volume. Finishing credits distance weighted
+-    by spindle speed at a known axial depth, independent of its magnitude.
++    Configured PPO credits nominal swept volume plus completed-pass mean
++    removal rate. At fixed depth the volume fraction equals travel progress.
+     """
+ 
+     def __init__(
+@@ -300,6 +300,7 @@ class DenseProductivePlateReward:
+         eta_dot_weight: float | None = None,
+         eta_scale: float | None = None,
+         eta_dot_scale: float | None = None,
++        pass_rate_weight: float | None = None,
+     ):
+         # Old names -> new face-milling names.
+         if ac_min is not None:
+@@ -327,6 +328,8 @@ class DenseProductivePlateReward:
+         self.wdot_weight = float(wdot_weight)
+         self.action_weight = float(action_weight)
+         self.productivity_weight = float(productivity_weight)
++        # Missing on old checkpoints: replay their original finishing reward.
++        self.pass_rate_weight = None if pass_rate_weight is None else float(pass_rate_weight)
+         self.running_reward_scale = float(running_reward_scale)
+         if not np.isfinite(self.running_reward_scale) or self.running_reward_scale < 0.0:
+             raise ValueError("running_reward_scale must be finite and non-negative.")
+@@ -491,6 +494,8 @@ class DenseProductivePlateReward:
+         # depth out and credits throughput via the physical speed ratio.
+         step_progress = info.get("pass_step_progress")
+         physical_speed_ratio = omega / self.omega_max
++        if self.pass_rate_weight is not None and step_progress is None:
++            raise ValueError("Pass-rate reward requires plant progress diagnostics")
+         if step_progress is None:
+             # Standalone reward users without pass kinematics use normalized MRR.
+             ae_ratio = ae / self.ae_default if has_ae_action and self.include_ae_in_productivity else 1.0
+@@ -502,7 +507,9 @@ class DenseProductivePlateReward:
+                 else float(step_progress) * max(ap, 0.0) / self.ap_max
+             )
+         else:
+-            raw_productivity_score = float(step_progress) * physical_speed_ratio
++            raw_productivity_score = float(step_progress)
++            if self.pass_rate_weight is None:
++                raw_productivity_score *= physical_speed_ratio
+         productivity_gate = _productivity_vibration_gate(
+             w_rms=w_rms,
+             wdot_rms=wdot_rms,
+@@ -541,7 +548,7 @@ class DenseProductivePlateReward:
+         # remain in their configured physical reward units and are not scaled.
+         reward = self.running_reward_scale * running_reward_unscaled + productivity_credit
+ 
+-        terminal_adjustment, terminal_terms = _terminal_adjustment(
++        _, terminal_terms = _terminal_adjustment(
+             terminated=bool(terminated),
+             truncated=bool(truncated),
+             info=info,
+@@ -550,7 +557,17 @@ class DenseProductivePlateReward:
+             pass_completion_bonus=self.pass_completion_bonus,
+             failure_progress_penalty_weight=self.failure_progress_penalty_weight,
+         )
+-        reward += terminal_adjustment
++        # Credit mean MRR exactly once, and only on a qualified safe pass.
++        rate_credit = 0.0
++        if self.pass_rate_weight is not None and terminated and _pass_completed(info):
++            ratio = float(info["pass_mrr_fraction"])
++            if not np.isfinite(ratio) or not 0 <= ratio <= 1 + 1e-8:
++                raise FloatingPointError("Invalid normalized completed-pass removal rate")
++            rate_credit = self.pass_rate_weight * ratio
++            terminal_terms["terminal_bonus"] += rate_credit
++            terminal_terms["terminal_adjustment"] += rate_credit
++        terminal_terms["pass_rate_credit"] = rate_credit
++        reward += terminal_terms["terminal_adjustment"]
+ 
+         self.last_reward_terms = {
+             "vibration_w_cost": float(w_cost),
+diff --git a/scripts/check_ppo_resolution.py b/scripts/check_ppo_resolution.py
+index c43ee4b3ca5b40d18b540870674ea1d4fb25ff5b..15003ddaf88986dd1c0b1f1bdc764a1aa28176c7 100644
+--- a/scripts/check_ppo_resolution.py
++++ b/scripts/check_ppo_resolution.py
+@@ -11,7 +11,7 @@ from custom_rl.envs.registration import gym_make_plate
+ from experiment import _load_experiment_config, resolve_env_options
+ 
+ 
+-def replay(mode, substeps, steps, seed, line):
++def replay(mode, substeps, steps, seed, line, rpm=None, depth=None):
+     cfg = _load_experiment_config(Path(__file__).resolve().parents[1] / "configs" / f"{mode}.yaml")
+     kwargs = resolve_env_options(cfg)
+     env = gym_make_plate(cfg["env_id"], dt=.001 / substeps, n_substeps=substeps,
+@@ -19,10 +19,20 @@ def replay(mode, substeps, steps, seed, line):
+                          dynamics_uncertainty_std=cfg["noise"]["dynamics_uncertainty_std"], **kwargs)
+     rows = []
+     try:
+-        env.reset(seed=seed, options={"y0": line})
++        p = env.unwrapped.plant
++        depth = (1.0 if p.control_ap else p.ap_fixed) if depth is None else depth
++        if not p.ap_min <= depth <= p.ap_max or not 0 <= line <= p.L2:
++            raise ValueError("Depth or milling line outside the plant bounds")
++        env.reset(seed=seed, options={"y0": line, "ap": depth})
+         for i in range(steps):
+             speed = 0.35 * np.sin(2 * np.pi * i / 80)
+-            action = [speed, -5/6] if mode == "roughing" else [speed]
++            if rpm is not None:
++                speed = 2 * (rpm*np.pi/30 - p.omega_min) / (p.omega_max - p.omega_min) - 1
++                if not abs(speed) <= 1 + 1e-12:
++                    raise ValueError("RPM outside the plant bounds")
++            action = [speed]
++            if p.control_ap:
++                action.append(2*(depth-p.ap_min)/(p.ap_max-p.ap_min)-1)
+             _, reward, end, cap, info = env.step(np.array(action))
+             rows.append([info["interval_sensor_mean_square"][0], info["max_displacement_m"],
+                          reward, *info["w_sensor"]])
+@@ -38,19 +48,22 @@ def main():
+     parser.add_argument("--steps", type=int, default=128)
+     parser.add_argument("--seed", type=int, default=42)
+     parser.add_argument("--line", type=float, default=0.2)
++    parser.add_argument("--mode", choices=("roughing", "finishing"))
++    parser.add_argument("--depth", type=float, help="Constant depth in mm")
++    parser.add_argument("--rpm", type=float, help="Constant rpm instead of the speed sweep")
+     args = parser.parse_args()
+     register_envs()
+-    for mode in ("roughing", "finishing"):
++    for mode in ([args.mode] if args.mode else ["roughing", "finishing"]):
+         runs = []
+-        for n in (4, 10, 20):
+-            rows, reason = replay(mode, n, args.steps, args.seed, args.line)
++        for n in (4, 10, 20, 40):
++            rows, reason = replay(mode, n, args.steps, args.seed, args.line, args.rpm, args.depth)
+             print(mode, 1000/n, "us", len(rows), reason, "RMS_m", np.sqrt(rows[:,0].mean()),
+                   "peak_m", rows[:,1].max(), "return", rows[:,2].sum())
+             runs.append(rows)
+         k = min(map(len, runs))
+-        for n, rows in zip((4, 10), runs):
++        for n, rows in zip((4, 10, 20), runs):
+             err = rows[:k,3:] - runs[-1][:k,3:]
+-            print(mode, 1000/n, "us vs 50 us, common steps", k, "sensor RMSE_m", np.sqrt(np.mean(err**2)))
++            print(mode, 1000/n, "us vs 25 us, common steps", k, "sensor RMSE_m", np.sqrt(np.mean(err**2)))
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/scripts/compare_ppo_encoders.py b/scripts/compare_ppo_encoders.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f22a4565e316f96c95506cb32252191546370398
+--- /dev/null
++++ b/scripts/compare_ppo_encoders.py
+@@ -0,0 +1,93 @@
++"""Paired held-out PPO results. One independent summary per training seed."""
++import argparse
++import csv
++import json
++from pathlib import Path
++
++import matplotlib.pyplot as plt
++import numpy as np
++
++
++METRICS = {
++    "pass_completion_fraction": "Pass completion fraction",
++    "safety_fraction": "Safety stop fraction",
++    "qualified_mrr_mm3_s": "MRR, incomplete = 0 (mm³/s)",
++    "final_pass_progress": "Final pass fraction",
++    "rms_w_m": "Observed sensor RMS (m)",
++    "inference_mean_wall_ms": "Mean predict latency (ms)",
++}
++
++
++def read_run(root):
++    path = root / "evaluation"
++    manifest = json.loads((path / "evaluation_manifest.json").read_text(encoding="utf8"))
++    keys = ("env_id", "evaluation_env_kwargs", "controller_sample_time_s",
++            "evaluation_seed_base", "n_episodes", "n_mc")
++    setup = {k: manifest[k] for k in keys}
++    setup["final"] = manifest["arguments"]["prefer_final"]
++    seeds = sorted(manifest["training_seeds"])
++    with (path / "physical_outcomes_replicas.csv").open(newline="") as stream:
++        pairs = [(int(r["training_seed"]), int(r["scenario_index"]), int(r["mc_index"]),
++                  int(r["reset_seed"]), float(r["y_line_m"]), r["ap_fixed_mm"])
++                 for r in csv.DictReader(stream)]
++    expected = [(s, i, j) for s in seeds for i in range(setup["n_episodes"])
++                for j in range(setup["n_mc"])]
++    if not expected or sorted(p[:3] for p in pairs) != expected:
++        raise ValueError(f"Incomplete or duplicate evaluations in {path}")
++    setup["replicas"] = sorted(pairs)
++    for s in seeds:
++        logs = root / "logs" / f"seed_{s}"
++        cfg = json.loads((logs / "training_config.json").read_text(encoding="utf8"))
++        summary = json.loads((logs / "training_summary.json").read_text(encoding="utf8"))
++        setup[s] = (cfg["environment"]["kwargs"], cfg["evaluation_callback"],
++                    {k:v for k,v in cfg["ppo"].items() if k not in {"encoder","history_steps","history_span_s"}},
++                    summary["controller_transitions_reported"])
++    with (path / "physical_outcomes_policies.csv").open(newline="") as stream:
++        rows = list(csv.DictReader(stream))
++    values = {}
++    for key in METRICS:
++        column = sorted((int(r["training_seed"]), float(r["mean"])) for r in rows if r["metric"] == key)
++        if [s for s,_ in column] != seeds or not np.isfinite([x for _,x in column]).all():
++            raise ValueError(f"Missing or invalid {key} in {path}")
++        values[key] = np.array([x for _,x in column])
++    return setup, seeds, manifest["encoder"], manifest["history_steps"], values
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("runs", nargs="+", type=Path, help="Baseline first, then one or more alternatives")
++    parser.add_argument("--out", type=Path, required=True)
++    args = parser.parse_args()
++    runs = [read_run(root) for root in args.runs]
++    if len(runs) < 2 or any(r[0] != runs[0][0] for r in runs[1:]):
++        raise ValueError("Need matched conditions, seeds, training budgets and evaluation cases")
++    labels = [name if n == 1 else f"{name} ({n})" for _,_,name,n,_ in runs]
++    if len(set(labels)) != len(labels):
++        raise ValueError("Duplicate encoder and history length")
++    args.out.mkdir(parents=True, exist_ok=True)
++    fig, axes = plt.subplots(2, 3, figsize=(12, 6), layout="constrained")
++    with (args.out / "paired_ppo.csv").open("w", newline="") as stream:
++        writer = csv.writer(stream)
++        writer.writerow(["metric","encoder","n_seeds","mean","seed_sd","mean_difference","paired_sd"])
++        for ax, (key, title) in zip(axes.flat, METRICS.items()):
++            for i, (_, seeds, _, _, data) in enumerate(runs):
++                x = data[key]
++                diff = x - runs[0][-1][key]
++                sd = x.std(ddof=1) if len(x) > 1 else None
++                writer.writerow([key,labels[i],len(x),x.mean(),sd,diff.mean(),
++                                 diff.std(ddof=1) if len(x)>1 else None])
++                ax.scatter(np.full(len(x), i), x, color="0.6", s=18)
++                ax.errorbar(i, x.mean(), yerr=sd, fmt="o", capsize=4, color="C0")
++            ax.set_xticks(range(len(labels)), labels)
++            if key.endswith("_fraction") or key == "final_pass_progress":
++                ax.set_ylim(-.05, 1.05)
++            ax.set_title(title, fontsize=10)
++            ax.grid(axis="y", alpha=.25)
++    fig.suptitle(f"{runs[0][0]['env_id']} · {len(runs[0][1])} training seed(s) · mean ± sample SD when defined")
++    for ext in ("png", "pdf"):
++        fig.savefig(args.out / f"paired_ppo.{ext}", dpi=180)
++    plt.close(fig)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/scripts/eval_policy.py b/scripts/eval_policy.py
+index 03f5df07410d11289cef52142a5ee7467a983978..1b9d59f365e4f3cfe24f9c92ae111c49b861d1ab 100644
+--- a/scripts/eval_policy.py
++++ b/scripts/eval_policy.py
+@@ -92,6 +92,9 @@ PROCESS_KEYS = (
+     "mean_chip_mm",
+     "max_chip_mm",
+     "max_abs_w_m",
++    "interval_peak_m",
++    "nominal_mrr_mm3_s",
++    "nominal_removed_volume_mm3",
+     "Fx_N",
+     "Fy_N",
+     "Fz_N",
+@@ -296,6 +299,8 @@ def _resolve_eval_settings(args: argparse.Namespace, config: dict[str, Any] | No
+         )
+ 
+     settings = {
++        "encoder": ppo_cfg.get("encoder", "mlp"),
++        "history_steps": ppo_cfg.get("history_steps", 1),
+         "env_id": env_id,
+         "reward": reward,
+         "dt": float(pick("dt", env_cfg.get("dt_s"), EVAL_DEFAULT_DT)),
+@@ -314,6 +319,13 @@ def _resolve_eval_settings(args: argparse.Namespace, config: dict[str, Any] | No
+         "ap_max": args.ap_max if args.ap_max is not None else saved_kwargs.get("ap_max", DEFAULT_FINISH_AP_MAX_MM if finishing else None),
+         "training_env_kwargs": dict(saved_kwargs),
+     }
++    rows = settings["history_steps"]
++    if (settings["encoder"] not in ("mlp", "stack", "gru") or type(rows) is not int or
++            rows < 1 or (rows == 1) != (settings["encoder"] == "mlp")):
++        raise ValueError("Inconsistent policy history settings")
++    cadence = settings["dt"] * settings["n_substeps"] * settings["controller_hold_env_steps"]
++    if rows > 1 and not np.isclose(cadence, env_cfg["controller_sample_time_s"], rtol=1e-9, atol=1e-12):
++        raise ValueError("Changing the decision interval also changes the learned history span")
+     # Keep kwargs consistent with the resolved effective horizon.
+     settings["training_env_kwargs"]["max_episode_steps"] = int(settings["max_episode_steps"])
+     if finishing:
+@@ -497,6 +509,13 @@ def _process_snapshot(info: dict[str, Any], env: gym.Env) -> dict[str, float]:
+         w_sensor = np.asarray(info["w_sensor"], dtype=np.float64).reshape(-1)
+         process["max_abs_w_m"] = float(np.max(np.abs(w_sensor))) if w_sensor.size else float("nan")
+ 
++    process["interval_peak_m"] = info["max_displacement_m"]
++    process["nominal_removed_volume_mm3"] = info["nominal_removed_volume_mm3"]
++    if "pass_step_progress" in info:
++        process["nominal_mrr_mm3_s"] = (
++            1000 * plant._pass_length_m * info["pass_step_progress"]
++            * info["ap_mm"] * info["ae_mm"] / env.unwrapped._step_dt
++        )
+     if "F_total_N" in info:
+         f_total = np.asarray(info["F_total_N"], dtype=np.float64).reshape(-1)
+         if f_total.size >= 3:
+@@ -690,7 +709,11 @@ def main() -> int:
+         help="Load final_<seed>.zip instead of best eval checkpoint (default: best_model.zip)",
+     )
+ 
++    parser.add_argument("--trace-scenarios", type=int, default=None,
++                        help="Save trajectories for the first K scenarios. Others retain final samples and full metrics.")
+     args = parser.parse_args()
++    if args.trace_scenarios is not None and args.trace_scenarios < 0:
++        raise SystemExit("--trace-scenarios must be nonnegative.")
+ 
+     if args.n_episodes <= 0:
+         raise SystemExit("--n-episodes must be positive.")
+@@ -867,6 +890,11 @@ def main() -> int:
+             env_kwargs.update(overrides)
+ 
+         env = make_registered_plate_env(_env_id=args.env_id, **env_kwargs)
++        if settings["history_steps"] > 1:
++            from custom_rl.ppo_history import DecisionHistory, WindowGRU
++            if isinstance(model.policy.features_extractor, WindowGRU) != (settings["encoder"] == "gru"):
++                raise ValueError("Policy extractor disagrees with training_config.json")
++            env = DecisionHistory(env, settings["history_steps"], args.policy_hold_env_steps)
+         _assert_model_env_compatible(model, env, model_path)
+ 
+         actual_max_steps = getattr(env.unwrapped, "max_episode_steps", None)
+@@ -879,6 +907,8 @@ def main() -> int:
+         max_steps = int(settings["max_episode_steps"] or actual_max_steps)
+         metadata = _get_metadata(env, max_steps, settings["reward"])
+         metadata["env_id"] = args.env_id
++        metadata["encoder"] = settings["encoder"]
++        metadata["history_steps"] = settings["history_steps"]
+         metadata["training_seed"] = int(seed)
+         metadata["checkpoint_path"] = str(model_path)
+         metadata["checkpoint_sha256"] = _file_sha256(model_path)
+@@ -930,6 +960,7 @@ def main() -> int:
+             ("dynamics_uncertainty_std", training_env.get("dynamics_uncertainty_std"), settings["dynamics_uncertainty_std"]),
+             ("randomize_y0", training_env.get("randomize_y0"), settings["randomize_y0"]),
+             ("controller_hold_env_steps", training_env.get("controller_hold_env_steps"), settings["controller_hold_env_steps"]),
++            ("pass_rate_weight", training_kwargs.get("pass_rate_weight"), env_kwargs.get("pass_rate_weight")),
+             ("omega_cost_weight", training_kwargs.get("omega_cost_weight"), env_kwargs.get("omega_cost_weight")),
+             ("pass_completion_bonus", training_kwargs.get("pass_completion_bonus"), env_kwargs.get("pass_completion_bonus")),
+             ("running_reward_scale", training_kwargs.get("running_reward_scale"), env_kwargs.get("running_reward_scale")),
+@@ -1017,6 +1048,7 @@ def main() -> int:
+         metadata["eval_n_episodes"] = int(args.n_episodes)
+         metadata["eval_n_mc"] = int(args.n_mc)
+         metadata["trajectory_record_every"] = int(args.record_every)
++        metadata["trace_scenarios"] = args.trace_scenarios
+         metadata["full_step_metrics"] = True
+         metadata["recording_warning"] = (
+             "Subsampled trajectories are not suitable for spectral inference or transient peak estimation. "
+@@ -1033,6 +1065,7 @@ def main() -> int:
+         trajectories: list[dict[str, Any]] = []
+ 
+         for ep in range(args.n_episodes):
++            trace = args.trace_scenarios is None or ep < args.trace_scenarios
+             mc_runs: list[dict[str, Any]] = []
+             episode_y_line = _episode_y_line(
+                 env, args, randomize_y0=settings["randomize_y0"], episode=ep
+@@ -1124,7 +1157,8 @@ def main() -> int:
+                     action_times.append(float(sim_time))
+ 
+                     obs, reward, terminated, truncated, info = env.step(action_arr)
+-                    obs_arr = np.asarray(obs, dtype=np.float64).reshape(-1)
++                    raw = env.raw_obs if settings["history_steps"] > 1 else obs
++                    obs_arr = np.asarray(raw, dtype=np.float64).reshape(-1)
+                     if not np.all(np.isfinite(obs_arr)):
+                         raise RuntimeError(f"Environment produced non-finite observation at episode {ep}, MC {mc}.")
+ 
+@@ -1162,11 +1196,8 @@ def main() -> int:
+ 
+                     # Preserve the last sample as well as regular sampled steps;
+                     # post-step samples correspond to post-step physical times.
+-                    save_step = (
+-                        args.record_every == 1
+-                        or fair_eval_step == 1
+-                        or fair_eval_step % args.record_every == 0
+-                        or bool(terminated or truncated)
++                    save_step = bool(terminated or truncated) or (
++                        trace and (fair_eval_step == 1 or fair_eval_step % args.record_every == 0)
+                     )
+                     if save_step:
+                         observations.append(obs_arr.tolist())
+@@ -1237,7 +1268,8 @@ def main() -> int:
+                         settings["gamma_per_env_step"]
+                     ),
+                     "recorded_length": int(len(rewards)),
+-                    "rewards_are_subsampled": bool(args.record_every > 1),
++                    "terminal_sample_only": not trace,
++                    "rewards_are_subsampled": not trace or args.record_every > 1,
+                     "terminated": bool(terminated_final),
+                     "truncated": bool(truncated_final),
+                     "pass_completed": bool(pass_completed_final),
+@@ -1249,6 +1281,9 @@ def main() -> int:
+                 run["summary"]["nominal_removed_volume_mm3"] = nominal_volume_mm3
+                 run["summary"]["mean_nominal_mrr_mm3_s"] = float(
+                     nominal_volume_mm3 / run["summary"]["duration_s"])
++                run["summary"]["qualified_mrr_mm3_s"] = (
++                    run["summary"]["mean_nominal_mrr_mm3_s"] if pass_completed_final else 0.0
++                )
+                 run["summary"]["rms_w_m"] = float(np.sqrt(full_w_sum_sq / full_w_count)) if full_w_count else float("nan")
+                 run["summary"]["max_abs_w_m"] = float(full_w_max) if full_w_count else float("nan")
+                 run["summary"]["rms_force_N"] = float(np.sqrt(full_force_sum_sq / full_force_count)) if full_force_count else float("nan")
+@@ -1281,7 +1316,7 @@ def main() -> int:
+                 sum(r["summary"]["duration_s"] >= t for r in mc_runs)
+                 for t in mc_summary["support_time_s"]
+             ]
+-            if args.n_mc > 1 and mc_runs:
++            if trace and args.n_mc > 1 and mc_runs:
+                 w_series: list[np.ndarray] = []
+                 times_runs: list[np.ndarray] = []
+                 for run in mc_runs:
+@@ -1342,7 +1377,13 @@ def main() -> int:
+         out_path = out_dir / f"trajectories_seed{seed}.json"
+         staged_path = stage_dir / out_path.name
+         with staged_path.open("w", encoding="utf-8") as f:
+-            json.dump(_to_jsonable(trajectories), f, indent=None, allow_nan=False)
++            f.write("[")
++            for index, episode in enumerate(trajectories):
++                if index:
++                    f.write(",")
++                json.dump(_to_jsonable(episode), f, allow_nan=False)
++            f.write("]")
++        trajectories.clear()
+ 
+         manifest_models.append({
+             "training_seed": int(seed),
+@@ -1367,7 +1408,10 @@ def main() -> int:
+         return 1
+ 
+     manifest = {
+-        "schema_version": 2,
++        "schema_version": 3,
++        "encoder": settings["encoder"],
++        "history_steps": settings["history_steps"],
++        "evaluation_env_kwargs": env_kwargs,
+         "created_at": __import__("datetime").datetime.now().astimezone().isoformat(),
+         "model_dir": str(model_dir),
+         "output_dir": str(out_dir),
+@@ -1429,6 +1473,7 @@ def main() -> int:
+                     "pass_progress": summ["final_pass_progress"],
+                     "nominal_removed_volume_mm3": summ["nominal_removed_volume_mm3"],
+                     "mean_nominal_mrr_mm3_s": summ["mean_nominal_mrr_mm3_s"],
++                    "qualified_mrr_mm3_s": summ["qualified_mrr_mm3_s"],
+                     "pass_completed": summ["pass_completed"],
+                     "terminated": run["terminated"],
+                     "truncated": run["truncated"],
+@@ -1436,7 +1481,7 @@ def main() -> int:
+                 })
+             row = {"training_seed": seed, "scenario_index": episode["episode"], "n_mc": len(summaries)}
+             for name in ("return", "duration_s", "nominal_removed_volume_mm3",
+-                         "mean_nominal_mrr_mm3_s", "rms_w_m", "max_abs_w_m",
++                         "mean_nominal_mrr_mm3_s", "qualified_mrr_mm3_s", "rms_w_m", "max_abs_w_m",
+                          "rms_force_N", "peak_force_N", "spindle_speed_total_variation_rpm",
+                          "depth_total_variation_mm", "inference_mean_wall_ms",
+                          "final_feed_progress", "final_pass_progress"):
+diff --git a/scripts/experiment.py b/scripts/experiment.py
+index fc476454609a0781c4d73ae2728b7e97927c6e82..b243ad30a7dcb6a2ae43a71218d366728f424f48 100644
+--- a/scripts/experiment.py
++++ b/scripts/experiment.py
+@@ -100,7 +100,7 @@ def _load_experiment_config(path: Path, *, _stack: tuple[Path, ...] = ()) -> dic
+ _TIMING = set("dt n_substeps controller_hold_env_steps max_episode_steps".split())
+ _TRAIN = set(("total_timesteps n_envs vec_env start_method device progress_bar learning_rate "
+               "final_learning_rate n_steps batch_size n_epochs gamma gae_lambda clip_range "
+-              "final_clip_range n_eval_episodes eval_freq checkpoint_freq callback_eval_seed").split())
++              "encoder history_steps target_kl log_std_init final_clip_range n_eval_episodes eval_freq checkpoint_freq callback_eval_seed").split())
+ 
+ 
+ def _check_eval(values):
+@@ -110,6 +110,9 @@ def _check_eval(values):
+         if key in {"overwrite", "prefer_final"}:
+             if type(value) is not bool:
+                 raise ValueError(f"Expected boolean evaluation.{key}")
++        elif key == "trace_scenarios":
++            if type(value) is not int or value < 0:
++                raise ValueError("evaluation.trace_scenarios must be a nonnegative integer")
+         elif key not in {"n_episodes", "n_mc", "evaluation_seed"} or type(value) is not int or value < int(key != "evaluation_seed"):
+             raise ValueError(f"Unknown or invalid evaluation.{key}")
+ 
+@@ -208,6 +211,7 @@ def _config_to_train_argv(cfg: dict[str, Any], overrides: argparse.Namespace) ->
+         "ap_fixed",
+         "output_root",
+         "run_name",
++        "encoder", "history_steps", "target_kl", "log_std_init",
+         "total_timesteps",
+         "n_envs",
+         "vec_env",
+@@ -281,6 +285,8 @@ def _config_to_train_argv(cfg: dict[str, Any], overrides: argparse.Namespace) ->
+     add_opt("--ap-fixed", "ap_fixed", condition=is_finishing)
+     add_opt("--output-root", "output_root")
+     add_opt("--run-name", "run_name")
++    for name in ("encoder", "history_steps", "target_kl", "log_std_init"):
++        add_opt("--" + name.replace("_", "-"), name)
+     add_opt("--total-timesteps", "total_timesteps")
+     add_opt("--n-envs", "n_envs")
+     add_opt("--vec-env", "vec_env")
+@@ -316,13 +322,15 @@ def _config_to_train_argv(cfg: dict[str, Any], overrides: argparse.Namespace) ->
+ def _find_new_run_dir(output_root: Path, before: set[Path]) -> Path:
+     after = {p.resolve() for p in list_runs(output_root)}
+     created = sorted(after - before, key=lambda p: p.stat().st_mtime, reverse=True)
++    if len(created) > 1:
++        raise RuntimeError("Ambiguous simultaneous runs. Use a dedicated output root.")
+     if created:
+         return created[0]
+     # Fallback: LATEST pointer written by the trainer
+     from run_paths import read_latest_pointer
+ 
+     pointed = read_latest_pointer(output_root)
+-    if pointed is not None:
++    if pointed is not None and pointed.resolve() not in before:
+         return pointed
+     raise FileNotFoundError(
+         f"Training finished but no new run directory was found under {output_root}."
+@@ -350,6 +358,7 @@ def cmd_train(args: argparse.Namespace) -> int:
+         return 0
+ 
+     run_dir = _find_new_run_dir(output_root, before)
++    args.trained_run_dir = run_dir
+     write_latest_pointer(run_dir, output_root)
+     frozen = dict(cfg)
+     # Training_config.json remains authoritative; this records the actual CLI
+@@ -377,6 +386,8 @@ def _eval_settings_from_run(run_dir: Path, cfg_eval: dict[str, Any]) -> list[str
+         str(int(cfg_eval.get("n_mc", 5))),
+     ]
+     _check_eval(cfg_eval)
++    if "trace_scenarios" in cfg_eval:
++        argv.extend(["--trace-scenarios", str(cfg_eval["trace_scenarios"])])
+     if "evaluation_seed" in cfg_eval:
+         argv.extend(["--evaluation-seed", str(cfg_eval["evaluation_seed"])])
+     if cfg_eval.get("overwrite", True):
+@@ -582,8 +593,7 @@ def cmd_run(args: argparse.Namespace) -> int:
+         return rc
+ 
+     output_root = _resolve_output_root(args.output_root)
+-    # Prefer LATEST written by train
+-    run_dir = resolve_run_dir(run="latest", output_root=output_root)
++    run_dir = args.trained_run_dir
+ 
+     # Re-bind eval/plot to this run
+     eval_args = argparse.Namespace(
+@@ -614,9 +624,6 @@ def cmd_run(args: argparse.Namespace) -> int:
+     print(f"  evaluation  : {evaluation_dir(run_dir)}")
+     print(f"  plots       : {plots_dir(run_dir)}")
+     print(f"TensorBoard   : tensorboard --logdir \"{logs_dir(run_dir)}\"")
+-    print("Optional NMPC comparison:")
+-    print(f'  python scripts/experiment.py mpc --run-dir "{run_dir}"')
+-    print(f'  python scripts/experiment.py compare --run-dir "{run_dir}"')
+     return 0
+ 
+ 
+@@ -658,6 +665,10 @@ def _add_train_override_args(parser: argparse.ArgumentParser) -> None:
+                         choices=["dense", "productive"])
+     parser.add_argument("--ap-max", type=float, default=None)
+     parser.add_argument("--ap-fixed", type=float, default=None, help="Finishing-only: constant training depth [mm].")
++    parser.add_argument("--encoder", choices=("mlp", "stack", "gru"))
++    parser.add_argument("--history-steps", type=int)
++    parser.add_argument("--target-kl", type=float)
++    parser.add_argument("--log-std-init", type=float)
+     parser.add_argument("--total-timesteps", type=int, default=None)
+     parser.add_argument("--n-envs", type=int, default=None)
+     parser.add_argument("--vec-env", choices=["subproc", "dummy"], default=None)
+diff --git a/scripts/experiment_contract.py b/scripts/experiment_contract.py
+index 5de9aaf49473480f46c7620fe687fee33e5cf157..5a7df2e9aaec8e5f21198db1761574ded678e697 100644
+--- a/scripts/experiment_contract.py
++++ b/scripts/experiment_contract.py
+@@ -25,6 +25,7 @@ NOISE_KEYS = frozenset({
+     "initial_eta_std", "initial_etad_std", "randomize_y0",
+ })
+ REWARD_KEYS = frozenset({
++    "pass_rate_weight",
+     "w_weight", "wdot_weight", "w_scale", "wdot_scale", "action_weight",
+     "negative_ap_weight", "ap_action_weight", "alive_bonus", "require_physical_info",
+     "w_clip", "wdot_clip", "ap_productive_target", "include_ae_in_productivity",
+diff --git a/scripts/plot_results.py b/scripts/plot_results.py
+index edff70acbd146ce26b8b0d936ab69d7b670ed1b8..d88fd1329ececc5a1b37602bd742856448a8e7fc 100644
+--- a/scripts/plot_results.py
++++ b/scripts/plot_results.py
+@@ -801,6 +801,9 @@ def plot_action_trajectories(
+ 
+ PROCESS_PLOT_SPECS = [
+     ("cutter_x", "Cutter x-position (m)"),
++    ("nominal_mrr_mm3_s", "Interval nominal MRR (mm³/s)"),
++    ("nominal_removed_volume_mm3", "Cumulative nominal volume (mm³)"),
++    ("interval_peak_m", "Interval sensor peak (m)"),
+ 
+     ("feed_progress", "Feed progress"),
+ 
+@@ -1276,13 +1279,15 @@ def plot_physical_outcomes(traj_dir: Path, out_dir: Path, seeds: list[int]) -> N
+             )
+     if len(rows_by_seed) > 1 and not conditions_matched:
+         print("Physical outcomes warning: scenarios could not be verified as paired across seeds; figure labels them as unpaired.")
+-    fig, axs = plt.subplots(2, 2, figsize=(11.2, 7.2), sharex=False)
++    fig, axs = plt.subplots(3, 2, figsize=(11.2, 10), sharex=False)
+     progress = "pass" if "final_pass_progress_mean" in all_rows[0] else "feed"
+     spec = [
+         ("rms_w_m_mean", "rms_w_m_sample_sd", 1e6, "MC-mean sensor displacement RMS (µm)"),
+         ("max_abs_w_m_mean", "max_abs_w_m_sample_sd", 1e6, "MC-mean peak |displacement| (µm)"),
+         (f"final_{progress}_progress_mean", f"final_{progress}_progress_sample_sd", 100.0, f"Final {progress} progress (%)"),
+         ("pass_completion_fraction", None, 100.0, "Pass completion (%)"),
++        ("mean_nominal_mrr_mm3_s_mean", "mean_nominal_mrr_mm3_s_sample_sd", 1., "Observed nominal MRR (mm³/s)"),
++        ("qualified_mrr_mm3_s_mean", "qualified_mrr_mm3_s_sample_sd", 1., "MRR with incomplete passes scored zero (mm³/s)"),
+     ]
+     colors = plt.rcParams["axes.prop_cycle"].by_key().get("color", ["C0", "C1", "C2"])
+     sorted_seeds = sorted(rows_by_seed)
+@@ -1316,7 +1321,7 @@ def plot_physical_outcomes(traj_dir: Path, out_dir: Path, seeds: list[int]) -> N
+         ax.set_xlabel("Held-out scenario" + (" index" if conditions_matched else " index (unpaired)"))
+         ax.set_ylabel(ylabel)
+         ax.grid(True, alpha=0.25)
+-        if idx == 3:
++        if idx in (2, 3):
+             ax.set_ylim(-5, 105)
+         ax.set_xticks(sorted({int(row["scenario_index"]) for rows in rows_by_seed.values() for row in rows}))
+     axs.ravel()[0].legend(frameon=False, fontsize=8)
+@@ -1368,7 +1373,9 @@ def plot_reliability_selection(log_dir: Path, out_dir: Path, seeds: list[int]) -
+         ("pass_completion_rate", "Pass completion rate", (0.0, 1.05)),
+         ("safety_termination_rate", "Safety-termination rate", (0.0, 1.05)),
+         ("median_completed_volume_mm3", "Median swept volume of completed passes [mm³]", None),
+-        ("median_progress", "Median final feed progress", (0.0, 1.05)),
++        ("median_progress", "Median final pass progress", (0.0, 1.05)),
++        ("median_completed_mrr_mm3_s", "Completed passes · median nominal MRR (mm³/s)", None),
++        ("median_completed_rms_w_m", "Completed passes · median sensor RMS (m)", None),
+     ]
+     histories = {}
+     for seed in seeds:
+@@ -1389,7 +1396,7 @@ def plot_reliability_selection(log_dir: Path, out_dir: Path, seeds: list[int]) -
+         print("No reliability metrics found; reliability plot skipped.")
+         return
+ 
+-    fig, axes = plt.subplots(2, 2, figsize=(12, 8), sharex=True)
++    fig, axes = plt.subplots(3, 2, figsize=(12, 10), sharex=True)
+     colors = plt.rcParams["axes.prop_cycle"].by_key().get("color", [f"C{i}" for i in range(10)])
+     for ax, (key, title, ylim) in zip(axes.reshape(-1), specs):
+         plotted = False
+@@ -1398,7 +1405,7 @@ def plot_reliability_selection(log_dir: Path, out_dir: Path, seeds: list[int]) -
+             if key not in h:
+                 continue
+             y = h[key]
+-            if key == "median_completed_volume_mm3":
++            if key.startswith("median_completed_"):
+                 if "pass_completion_rate" not in h:
+                     continue
+                 y = np.where(h["pass_completion_rate"] > 0, y, np.nan)
+diff --git a/scripts/ppo_reliability.py b/scripts/ppo_reliability.py
+index fee4193a0df963b1a65ebef8b78c0238f9fd0391..910ab2ad30b55caf75c7f8ba573b146c2d99b46b 100644
+--- a/scripts/ppo_reliability.py
++++ b/scripts/ppo_reliability.py
+@@ -45,10 +45,11 @@ def reliability_checkpoint_rank(metrics: dict[str, float], *, finishing: bool =
+         float(metrics["pass_completion_rate"]),
+         -float(metrics["safety_termination_rate"]),
+         -float(metrics["truncation_rate"]),
++        metrics.get("median_completed_return", 0.0),
++        metrics.get("median_completed_mrr_mm3_s", 0.0),
+         -metrics.get("median_completed_rms_w_m", 0.0) if finishing else metrics["median_completed_volume_mm3"],
+-        -metrics.get("median_completed_duration_s", 0.0) if finishing else metrics.get("median_completed_mrr_mm3_s", 0.0),
+-        -metrics["mean_max_displacement_m"],
+         float(metrics["median_progress"]),
++        -metrics["mean_max_displacement_m"],
+         float(metrics["mean_return"]),
+     )
+ 
+diff --git a/scripts/train_ppo_unified.py b/scripts/train_ppo_unified.py
+index 64893f4dca3dfaa03951f94aa6096c62aee33376..89ebaea52190470290ebce2d40b5fca9a0096d09 100644
+--- a/scripts/train_ppo_unified.py
++++ b/scripts/train_ppo_unified.py
+@@ -129,7 +129,7 @@ PPO_LOG_STD_INIT = -1.0
+ PPO_ADAM_EPS = 1e-5
+ 
+ # Initial action mean: mid-range spindle speed and a low initial ap in roughing.
+-SAFE_AP_FRACTION = 0.15
++SAFE_AP_FRACTION = 0.085
+ 
+ # PPO transitions equal fine environment transitions because controller hold=1.
+ DEFAULT_TOTAL_TIMESTEPS = 737_280
+@@ -214,7 +214,7 @@ class ControllerSampleTimeWrapper(gym.Wrapper):
+             peak_displacement = max(peak_displacement, float(info.get("max_displacement_m", 0.0)))
+             terms = info.get("reward_terms", {})
+             for key in reward_costs:
+-                reward_costs[key] += terms.get(key, 0.0)
++                reward_costs[key] += reward_discount * terms.get(key, 0.0)
+             reward_discount *= self.gamma_per_env_step
+             if terminated or truncated:
+                 break
+@@ -238,6 +238,7 @@ def make_registered_plate_env(
+     _env_id: str = ENV_ID_ROUGHING,
+     _controller_hold_env_steps: int = 1,
+     _gamma_per_env_step: float = 1.0,
++    _history_steps: int = 1,
+     **env_kwargs: Any,
+ ) -> gym.Env:
+     """Build the same fine-step plant and controller wrapper in every worker.
+@@ -248,11 +249,15 @@ def make_registered_plate_env(
+     """
+     register_envs()
+     env = gym_make_plate(_env_id, **env_kwargs)
+-    return ControllerSampleTimeWrapper(
++    controller = ControllerSampleTimeWrapper(
+         env, hold_env_steps=int(_controller_hold_env_steps),
+         gamma_per_env_step=float(_gamma_per_env_step),
+     )
+ 
++    if _history_steps > 1:
++        from custom_rl.ppo_history import DecisionHistory
++        return DecisionHistory(controller, _history_steps)
++    return controller
+ 
+ 
+ class ReliabilityEvalCallback(BaseCallback):
+@@ -299,10 +304,13 @@ class ReliabilityEvalCallback(BaseCallback):
+             "truncation_rate": [], "median_completed_return": [],
+             "median_completed_productivity": [], "median_completed_volume_mm3": [],
+             "median_progress": [], "mean_max_displacement_m": [],
++            "median_completed_mrr_mm3_s": [], "median_completed_rms_w_m": [],
++            "median_completed_duration_s": [],
+         }
+         self.episode_csv = self.log_dir / "evaluation_episodes.csv"
+         self.history_npz = self.log_dir / "evaluations.npz"
+ 
++        self.fine_steps = 0
+         self.visits = np.zeros(10, dtype=np.int64)
+         self.saturated = np.zeros(2 if not finishing else 1, dtype=np.int64)
+         self.completed = self.failures = self.timeouts = 0
+@@ -313,6 +321,7 @@ class ReliabilityEvalCallback(BaseCallback):
+             raise FloatingPointError("Nonfinite PPO transition")
+         self.saturated += (np.abs(actions) >= 1).sum(axis=0)
+         for done, info in zip(self.locals["dones"], self.locals["infos"]):
++            self.fine_steps += int(info["controller_hold_env_steps"])
+             progress = float(info["pass_progress"])
+             self.visits[min(9, int(10 * progress))] += 1
+             if done:
+@@ -374,6 +383,8 @@ class ReliabilityEvalCallback(BaseCallback):
+         self.history["median_completed_volume_mm3"].append(metrics["median_completed_volume_mm3"])
+         self.history["median_progress"].append(metrics["median_progress"])
+         self.history["mean_max_displacement_m"].append(metrics["mean_max_displacement_m"])
++        for key in ("median_completed_mrr_mm3_s", "median_completed_rms_w_m", "median_completed_duration_s"):
++            self.history[key].append(metrics[key] if metrics["completed_episodes"] else np.nan)
+         np.savez_compressed(self.history_npz, **{
+             key: np.asarray(value, dtype=np.float64) for key, value in self.history.items()
+         })
+@@ -539,6 +550,10 @@ def _parse_args() -> argparse.Namespace:
+         help="Optional unique run folder name. If omitted, a timestamped name is generated.",
+     )
+ 
++    parser.add_argument("--encoder", choices=("mlp", "stack", "gru"), default="mlp")
++    parser.add_argument("--history-steps", type=int, default=None)
++    parser.add_argument("--target-kl", type=float, default=PPO_TARGET_KL)
++    parser.add_argument("--log-std-init", type=float, default=PPO_LOG_STD_INIT)
+     parser.add_argument("--total-timesteps", type=int, default=DEFAULT_TOTAL_TIMESTEPS,
+                         help="Total PPO/controller transitions across all workers (default 737280 at 1 ms each).")
+     parser.add_argument("--n-envs", type=int, default=3)
+@@ -613,10 +628,26 @@ def _parse_args() -> argparse.Namespace:
+     mode = "finishing" if requested.env_id == ENV_ID_FINISHING else "roughing"
+     cfg = _flatten_train_cfg(_load_experiment_config(_SCRIPTS_DIR.parent / "configs" / f"{mode}.yaml"))
+     defaults = parser.parse_args(_config_to_train_argv(cfg, argparse.Namespace())[2:])
+-    return parser.parse_args(namespace=defaults)
++    base = json.loads(defaults.env_kwargs_json)
++    resolved = parser.parse_args(namespace=defaults)
++    if requested.env_kwargs_json is not None:
++        # A partial direct JSON override must not erase the remaining mode defaults.
++        supplied = json.loads(requested.env_kwargs_json)
++        if not isinstance(supplied, dict):
++            raise ValueError("--env-kwargs-json must decode to an object")
++        resolved.env_kwargs_json = json.dumps({**base, **supplied}, allow_nan=False)
++    return resolved
+ 
+ 
+ def _resolve_mode_defaults(args: argparse.Namespace) -> None:
++    if args.history_steps is None:
++        args.history_steps = 1 if args.encoder == "mlp" else 40
++    if args.history_steps < 1 or (args.history_steps == 1) != (args.encoder == "mlp"):
++        raise ValueError("Use one observation for mlp and at least two rows for stack/gru")
++    if not np.isfinite([args.target_kl, args.log_std_init]).all() or args.target_kl <= 0:
++        raise ValueError("Expected a positive finite KL target and finite log SD")
++    if not -10 <= args.log_std_init <= 2:
++        raise ValueError("log_std_init outside supported exploration range [-10, 2]")
+     if args.reward is None:
+         args.reward = "dense" if args.env_id == ENV_ID_FINISHING else "productive"
+ 
+@@ -650,11 +681,6 @@ def _validate_args(args: argparse.Namespace) -> None:
+ 
+     if args.n_envs <= 0:
+         raise ValueError("--n-envs must be positive.")
+-    if args.vec_env == "dummy" and args.n_envs != 1:
+-        raise ValueError(
+-            "DummyVecEnv with n_envs > 1 is unsafe for this plant's module-level "
+-            "regenerative-force state. Use --vec-env subproc."
+-        )
+     if os.name == "nt" and args.start_method != "spawn":
+         raise ValueError("On Windows, use --start-method spawn.")
+     if args.start_method not in mp.get_all_start_methods():
+@@ -680,6 +706,8 @@ def _validate_args(args: argparse.Namespace) -> None:
+     if not np.isfinite([args.dt, args.learning_rate, args.final_learning_rate,
+                         args.clip_range, args.final_clip_range, args.dynamics_uncertainty_std]).all():
+         raise ValueError("Nonfinite PPO configuration")
++    if not 0 < args.clip_range < 1:
++        raise ValueError("PPO clip_range must be in (0, 1)")
+     if args.dt <= 0.0 or args.n_substeps <= 0 or args.max_episode_steps <= 0:
+         raise ValueError("dt, n_substeps and max_episode_steps must all be positive.")
+     if args.controller_hold_env_steps <= 0:
+@@ -741,6 +769,17 @@ def _build_env_kwargs(args: argparse.Namespace) -> dict[str, Any]:
+                 raise ValueError(f"{key} must be a boolean")
+         if not extra.get("require_physical_info", True):
+             raise ValueError("PPO requires physical sensors")
++        if "pass_rate_weight" in extra:
++            for key in ("pass_rate_weight", "productivity_weight"):
++                if type(extra.get(key)) not in (int, float) or not np.isfinite(extra[key]) or extra[key] < 0:
++                    raise ValueError(f"Invalid economic coefficient {key}")
++        for key in ("N", "m_max", "n_max", "w_limit_grace_steps"):
++            if key in extra and (type(extra[key]) is not int or extra[key] <= 0):
++                raise ValueError(f"{key} must be a positive integer")
++        if extra.get("w_limit_grace_steps", 1) != 1:
++            raise ValueError("Hard PPO displacement safety requires w_limit_grace_steps=1")
++        if "eta_limit" in extra:
++            raise ValueError("eta_limit is inactive. Use the physical w_limit.")
+         kwargs.update(extra)
+     for key, value in extra.items():
+         if isinstance(value, (int, float)) and not np.isfinite(value):
+@@ -885,7 +924,8 @@ def _plant_snapshot(plant: Any, env: gym.Env) -> dict[str, Any]:
+ def _preflight(args: argparse.Namespace, env_kwargs: dict[str, Any]) -> tuple[dict[str, Any], list[float], float]:
+     """Instantiate the real project environment and validate key assumptions."""
+     register_envs()
+-    probe = gym_make_plate(args.env_id, **env_kwargs)
++    probe = make_registered_plate_env(_env_id=args.env_id, _history_steps=args.history_steps,
++                                      _controller_hold_env_steps=args.controller_hold_env_steps, **env_kwargs)
+     try:
+         if not isinstance(probe.action_space, gym.spaces.Box):
+             raise TypeError(
+@@ -914,6 +954,14 @@ def _preflight(args: argparse.Namespace, env_kwargs: dict[str, Any]) -> tuple[di
+             raise ValueError("Every action-space upper bound must exceed its lower bound.")
+ 
+         plant = probe.unwrapped.plant
++        for key in ("ae_default", "y0_min", "y0_max", "initial_eta_std", "initial_etad_std", "x_pass_end_tol"):
++            if env_kwargs.get(key) is not None and float(env_kwargs[key]) != getattr(plant, key):
++                raise ValueError(f"Plant would silently change {key}")
++        if not plant.n_sensors or any(not (0 <= x <= plant.L1 and 0 <= y <= plant.L2)
++                                      for x, y in plant.sensor_points):
++            raise ValueError("Need valid measurement locations on the plate")
++        if not 0 <= plant.y_cutter <= plant.L2 or plant.ae_default <= 0:
++            raise ValueError("Expected a milling line on the plate and positive radial immersion")
+         tooth_count = max(int(getattr(plant, "N", 1)), 1)
+         omega_max = max(float(getattr(plant, "omega_max", 0.0)), 1e-12)
+         minimum_tooth_delay = 2.0 * np.pi / (tooth_count * omega_max)
+@@ -923,6 +971,14 @@ def _preflight(args: argparse.Namespace, env_kwargs: dict[str, Any]) -> tuple[di
+                 f"regenerative delay {minimum_tooth_delay:.6g} s."
+             )
+ 
++        # A cap can be intentional for a smoke test. Never mistake it for full coverage.
++        cap = args.max_episode_steps * args.dt * args.n_substeps
++        slow = plant._pass_feed_end_m / plant._feed_rate_from_omega(plant.omega_min)
++        fast = plant._pass_feed_end_m / plant._feed_rate_from_omega(plant.omega_max)
++        if cap < slow:
++            print(f"WARNING: cap {cap:g} s, nominal pass {fast:g} to {slow:g} s. Check completion coverage.")
++        if args.dt * max(plant.omega_vec) > .3:
++            print("WARNING: fewer than 21 RK4 samples per fastest free cycle. Check timestep convergence.")
+         action_dim = int(np.prod(probe.action_space.shape))
+         safe_bias = _compute_safe_action_bias(plant, action_dim)
+         # This bias is defined for the environment's documented normalized action.
+@@ -937,6 +993,8 @@ def _preflight(args: argparse.Namespace, env_kwargs: dict[str, Any]) -> tuple[di
+ 
+         snapshot = _plant_snapshot(plant, probe)
+         snapshot["minimum_tooth_delay_s"] = float(minimum_tooth_delay)
++        snapshot["nominal_pass_seconds_fast_slow"] = [fast, slow]
++        snapshot["modal_frequencies_hz"] = (plant.omega_vec / (2*np.pi)).tolist()
+         snapshot["environment_step_dt_s"] = float(args.dt * args.n_substeps)
+         snapshot["controller_hold_env_steps"] = int(args.controller_hold_env_steps)
+         snapshot["controller_sample_time_s"] = float(
+@@ -1067,6 +1125,8 @@ def _train_one_seed(
+             "randomize_y0": args.randomize_y0,
+         },
+         "ppo": {
++            "encoder": args.encoder, "history_steps": args.history_steps,
++            "history_span_s": (args.history_steps - 1) * controller_sample_time,
+             "learning_rate_initial": args.learning_rate,
+             "learning_rate_final": args.final_learning_rate,
+             "n_steps": args.n_steps,
+@@ -1089,9 +1149,9 @@ def _train_one_seed(
+             "ent_coef": PPO_ENT_COEF,
+             "vf_coef": PPO_VF_COEF,
+             "max_grad_norm": PPO_MAX_GRAD_NORM,
+-            "target_kl": PPO_TARGET_KL,
++            "target_kl": args.target_kl,
+             "net_arch": {"pi": PPO_NET_ARCH, "vf": PPO_NET_ARCH},
+-            "log_std_init": PPO_LOG_STD_INIT,
++            "log_std_init": args.log_std_init,
+             "adam_epsilon": PPO_ADAM_EPS,
+             "normalize_observations": False,
+             "normalize_rewards": False,
+@@ -1114,10 +1174,10 @@ def _train_one_seed(
+             "checkpoint_selection_metric": (
+                 "lexicographic: pass_completion_rate desc, safety_termination_rate asc, "
+                 "truncation_rate asc, "
+-                + ("median_completed_rms_w_m asc, median_completed_duration_s asc, "
+-                   if args.env_id == ENV_ID_FINISHING else
+-                   "median_completed_volume_mm3 desc, median_completed_mrr_mm3_s desc, ")
+-                + "mean_max_displacement_m asc, median_progress desc, mean_return desc"
++                + "median_completed_return desc, median_completed_mrr_mm3_s desc, "
++                + ("median_completed_rms_w_m asc, " if args.env_id == ENV_ID_FINISHING
++                   else "median_completed_volume_mm3 desc, ")
++                + "median_progress desc, mean_max_displacement_m asc, mean_return desc"
+             ),
+             "cross_seed_note": (
+                 "Checkpoint selection replays the same fixed evaluation seed set "
+@@ -1155,6 +1215,7 @@ def _train_one_seed(
+ 
+     worker_env_kwargs = {
+         **env_kwargs,
++        "_history_steps": args.history_steps,
+         "_env_id": args.env_id,
+         "_controller_hold_env_steps": args.controller_hold_env_steps,
+         "_gamma_per_env_step": gamma_per_env_step,
+@@ -1164,10 +1225,7 @@ def _train_one_seed(
+     train_vec_cls = SubprocVecEnv if args.vec_env == "subproc" else DummyVecEnv
+     train_vec_kwargs = start_kwargs if train_vec_cls is SubprocVecEnv else None
+ 
+-    # Use a separate subprocess for evaluation even when training uses
+-    # DummyVecEnv. This isolates evaluation from the plant's module-level
+-    # regenerative-force state and prevents evaluation rollouts contaminating
+-    # a single-process training environment.
++    # Histories and RNG streams belong to each plant. Evaluation has one worker.
+     env = make_vec_env(
+         env_id=make_registered_plate_env,
+         n_envs=args.n_envs,
+@@ -1181,8 +1239,7 @@ def _train_one_seed(
+         env_id=make_registered_plate_env,
+         n_envs=1,
+         seed=callback_eval_seed,
+-        vec_env_cls=SubprocVecEnv,
+-        vec_env_kwargs=start_kwargs,
++        vec_env_cls=DummyVecEnv,
+         env_kwargs=worker_env_kwargs,
+     )
+ 
+@@ -1203,11 +1260,15 @@ def _train_one_seed(
+ 
+     policy_kwargs = {
+         "net_arch": {"pi": PPO_NET_ARCH, "vf": PPO_NET_ARCH},
+-        "log_std_init": PPO_LOG_STD_INIT,
++        "log_std_init": args.log_std_init,
+         "ortho_init": True,
+         "optimizer_kwargs": {"eps": PPO_ADAM_EPS},
+     }
+ 
++    if args.encoder == "gru":
++        from custom_rl.ppo_history import WindowGRU
++        policy_kwargs["features_extractor_class"] = WindowGRU
++
+     model = PPO(
+         policy="MlpPolicy",
+         env=env,
+@@ -1223,7 +1284,7 @@ def _train_one_seed(
+         ent_coef=PPO_ENT_COEF,
+         vf_coef=PPO_VF_COEF,
+         max_grad_norm=PPO_MAX_GRAD_NORM,
+-        target_kl=PPO_TARGET_KL,
++        target_kl=args.target_kl,
+         policy_kwargs=policy_kwargs,
+         tensorboard_log=str(seed_log_dir / "tensorboard"),
+         verbose=1,
+@@ -1238,7 +1299,7 @@ def _train_one_seed(
+     print(
+         f"PPO: lr={args.learning_rate:g}->{args.final_learning_rate:g}, "
+         f"gamma={args.gamma}, GAE={args.gae_lambda}, "
+-        f"clip={args.clip_range:g}->{args.final_clip_range:g}, target_kl={PPO_TARGET_KL}"
++        f"clip={args.clip_range:g}->{args.final_clip_range:g}, target_kl={args.target_kl}"
+     )
+     print(f"Output models: {model_root}; logs: {seed_log_dir}")
+ 
+@@ -1283,9 +1344,7 @@ def _train_one_seed(
+             "status": "completed",
+             "timesteps_reported_by_model": int(model.num_timesteps),
+             "controller_transitions_reported": int(model.num_timesteps),
+-            "environment_transitions_reported": int(
+-                model.num_timesteps * args.controller_hold_env_steps
+-            ),
++            "environment_transitions_reported": eval_callback.fine_steps,
+             "controller_sample_time_s": float(controller_sample_time),
+             "best_mean_eval_reward": (
+                 float(eval_callback.best_metrics["mean_return"])
+@@ -1327,7 +1386,7 @@ def main() -> int:
+     rollout_size = args.n_steps * args.n_envs
+     control_dt = args.dt * args.n_substeps
+     print("\n========== PPO PREFLIGHT: PASS ==========")
+-    print(f"Environment: {args.env_id}; reward: {args.reward}")
++    print(f"Environment: {args.env_id}; reward: {args.reward}; encoder={args.encoder}, rows={args.history_steps}")
+     print(
+         f"RK4: dt={args.dt:g} s x {args.n_substeps}; "
+         f"environment/safety step={control_dt:g} s"
+@@ -1354,7 +1413,7 @@ def main() -> int:
+         print(f"Fixed axial depth: {plant_snapshot['ap_fixed']:g} mm")
+     else:
+         print(f"Axial-depth action range: {plant_snapshot['ap_min']:g}-{plant_snapshot['ap_max']:g} mm")
+-    print(f"PPO gamma={args.gamma:.8f}; GAE lambda={args.gae_lambda:.8f}; log_std_init={PPO_LOG_STD_INIT}")
++    print(f"PPO gamma={args.gamma:.8f}; GAE lambda={args.gae_lambda:.8f}; log_std_init={args.log_std_init}")
+     print("Observation/reward normalization: OFF (raw observations; no VecNormalize)")
+     if "running_reward_scale" in env_kwargs:
+         print(
+@@ -1401,7 +1460,7 @@ def main() -> int:
+             "clip_range_final": args.final_clip_range,
+             "ent_coef": PPO_ENT_COEF,
+             "vf_coef": PPO_VF_COEF,
+-            "target_kl": PPO_TARGET_KL,
++            "target_kl": args.target_kl,
+             "net_arch": PPO_NET_ARCH,
+             "safe_action_bias": safe_bias,
+         },
+diff --git a/tests/test_ppo_economics_history.py b/tests/test_ppo_economics_history.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..42cf128b606b4359adf95e2cddf0774303032cdd
+--- /dev/null
++++ b/tests/test_ppo_economics_history.py
+@@ -0,0 +1,135 @@
++"""Real Gymnasium / SB3 contracts, including replay and early termination."""
++from pathlib import Path
++import sys
++import numpy as np
++import pytest
++import torch
++from stable_baselines3 import PPO
++from stable_baselines3.common.vec_env import DummyVecEnv
++
++from custom_rl.envs.registration import gym_make_plate
++from custom_rl.ppo_history import DecisionHistory, WindowGRU
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
++from train_ppo_unified import (make_registered_plate_env, _parse_args,
++                               _resolve_mode_defaults, _build_env_kwargs)
++
++ROUGH = "CustomODEPlate-v0"
++FINISH = "CustomODEPlateFinish-v0"
++
++
++def settings(monkeypatch, mode):
++    monkeypatch.setattr(sys, "argv", ["train_ppo_unified.py", "--env-id", mode])
++    args = _parse_args()
++    _resolve_mode_defaults(args)
++    return _build_env_kwargs(args)
++
++
++@pytest.mark.parametrize("mode", [ROUGH, FINISH])
++def test_paired_history_and_hold(mode):
++    common = dict(max_episode_steps=6, obs_noise_std=.002, dynamics_uncertainty_std=.001)
++    train = make_registered_plate_env(mode, _controller_hold_env_steps=2, _history_steps=4, **common)
++    replay = DecisionHistory(gym_make_plate(mode, **common), 4, stride=2)
++    try:
++        x = train.reset(seed=31)[0]
++        np.testing.assert_array_equal(x, replay.reset(seed=31)[0])
++        assert (x[:-1] == 0).all() and x[-1,-1] == 1
++        u = np.array([.4, -.87] if mode == ROUGH else [.4])
++        for i in range(3):
++            y, r, d, trunc, info = train.step(u)
++            _, r1, *_ = replay.step(u)
++            z, r2, _, cap, _ = replay.step(u)
++            np.testing.assert_array_equal(y, z)
++            np.testing.assert_allclose(y[-1, -len(u)-1:-1], u)
++            assert not d and trunc == cap == (i == 2)
++            assert r == pytest.approx(r1 + r2)
++        assert not train.reset(seed=32)[0][:-1].any()
++    finally:
++        train.close()
++        replay.close()
++
++
++@pytest.mark.parametrize("mode", [ROUGH, FINISH])
++def test_reward_units_and_qualified_rate(monkeypatch, mode):
++    kw = settings(monkeypatch, mode)
++    kw.update(x_pass_end_tol=.99997, initial_eta_std=0., dynamics_uncertainty_std=0.,
++              w_weight=0., wdot_weight=0., productivity_gate_enabled=False)
++    env = gym_make_plate(mode, **kw)
++    try:
++        env.reset(seed=2)
++        u = [1., 0.] if mode == ROUGH else [1.]
++        _, reward, done, cap, info = env.step(u)
++        assert done and not cap and info["pass_completed"]
++        depth = 6 if mode == ROUGH else 1
++        fraction = .5 if mode == ROUGH else 1.
++        volume = 28 * .03 * depth
++        qmax = 28 * (12 if mode == ROUGH else 1) * 4 * .2 * 4000/60
++        assert info["nominal_removed_volume_mm3"] == pytest.approx(volume)
++        bonus = kw["pass_rate_weight"] * volume / (.001*qmax)
++        assert info["reward_terms"]["pass_rate_credit"] == pytest.approx(bonus)
++        expected = 1 + bonus + fraction*kw["productivity_weight"] - .017/4800
++        assert reward == pytest.approx(expected)
++        if mode == ROUGH:
++            env.reset(seed=2)
++            _, r, d, cap, info = env.step([1., -1.])
++            assert d and not cap and info["termination_reason"] == "unproductive_pass"
++            assert r < -5 and info["reward_terms"]["pass_rate_credit"] == 0
++    finally:
++        env.close()
++
++
++def test_free_mode_rk4_guard():
++    with pytest.raises(ValueError, match="unstable"):
++        gym_make_plate(ROUGH, dt=.002, n_substeps=1)
++
++
++def test_gru_timeout_and_reload(tmp_path):
++    env = DummyVecEnv([lambda: make_registered_plate_env(FINISH, _history_steps=4, max_episode_steps=2)])
++    try:
++        model = PPO("MlpPolicy", env, n_steps=4, batch_size=4, n_epochs=1, seed=9,
++                    policy_kwargs=dict(features_extractor_class=WindowGRU))
++        obs = env.reset()
++        a = np.zeros((1,1))
++        env.step(a)
++        obs, _, done, infos = env.step(a)
++        assert done[0] and infos[0]["TimeLimit.truncated"]
++        assert infos[0]["terminal_observation"][:, -1].sum() == 3
++        assert obs[0,:, -1].sum() == 1
++        before = model.policy.features_extractor.gru.weight_ih_l0.detach().clone()
++        model.learn(8)
++        assert not torch.equal(before, model.policy.features_extractor.gru.weight_ih_l0)
++        model.save(tmp_path / "policy")
++        copy = PPO.load(tmp_path / "policy")
++        np.testing.assert_allclose(model.predict(obs, deterministic=True)[0],
++                                   copy.predict(obs, deterministic=True)[0])
++    finally:
++        env.close()
++
++
++@pytest.mark.parametrize("mode", [ROUGH, FINISH])
++def test_ideal_pass_return_increases_with_rate(monkeypatch, mode):
++    """Isolate economics from the separate nonlinear stability tests."""
++    env = gym_make_plate(mode, **settings(monkeypatch, mode))
++    try:
++        env.reset(seed=1)
++        f = env.unwrapped.reward_fn
++        x = env.unwrapped._state
++
++        def score(rpm, depth):
++            n = 67500000 // rpm
++            ratio = depth / 12 if mode == ROUGH else 1.
++            info = dict(omega_rad_s=rpm*np.pi/30, ap_mm=depth, ae_mm=28.,
++                        w_sensor=np.zeros(2), wdot_sensor=np.zeros(2),
++                        pass_step_progress=1/n, pass_step_volume_fraction=ratio/n,
++                        pass_mrr_fraction=ratio*rpm/4000)
++            u = np.array([(rpm-2200)/1800] + ([depth/6-1] if mode == ROUGH else []))
++            dense = f(0., x, u, x, False, False, info)
++            info.update(pass_completed=True, pass_progress=1., termination_reason="pass_completed")
++            last = f(0., x, u, x, True, False, info)
++            return (n-1)*dense + last
++
++        assert score(4000, 1) > score(2000, 1) > score(400, 1)
++        if mode == ROUGH:
++            assert score(4000, 12) > score(4000, 6) > score(4000, 1)
++    finally:
++        env.close()

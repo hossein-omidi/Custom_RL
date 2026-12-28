@@ -92,6 +92,9 @@ PROCESS_KEYS = (
     "mean_chip_mm",
     "max_chip_mm",
     "max_abs_w_m",
+    "interval_peak_m",
+    "nominal_mrr_mm3_s",
+    "nominal_removed_volume_mm3",
     "Fx_N",
     "Fy_N",
     "Fz_N",
@@ -296,6 +299,8 @@ def _resolve_eval_settings(args: argparse.Namespace, config: dict[str, Any] | No
         )
 
     settings = {
+        "encoder": ppo_cfg.get("encoder", "mlp"),
+        "history_steps": ppo_cfg.get("history_steps", 1),
         "env_id": env_id,
         "reward": reward,
         "dt": float(pick("dt", env_cfg.get("dt_s"), EVAL_DEFAULT_DT)),
@@ -314,6 +319,13 @@ def _resolve_eval_settings(args: argparse.Namespace, config: dict[str, Any] | No
         "ap_max": args.ap_max if args.ap_max is not None else saved_kwargs.get("ap_max", DEFAULT_FINISH_AP_MAX_MM if finishing else None),
         "training_env_kwargs": dict(saved_kwargs),
     }
+    rows = settings["history_steps"]
+    if (settings["encoder"] not in ("mlp", "stack", "gru") or type(rows) is not int or
+            rows < 1 or (rows == 1) != (settings["encoder"] == "mlp")):
+        raise ValueError("Inconsistent policy history settings")
+    cadence = settings["dt"] * settings["n_substeps"] * settings["controller_hold_env_steps"]
+    if rows > 1 and not np.isclose(cadence, env_cfg["controller_sample_time_s"], rtol=1e-9, atol=1e-12):
+        raise ValueError("Changing the decision interval also changes the learned history span")
     # Keep kwargs consistent with the resolved effective horizon.
     settings["training_env_kwargs"]["max_episode_steps"] = int(settings["max_episode_steps"])
     if finishing:
@@ -497,6 +509,13 @@ def _process_snapshot(info: dict[str, Any], env: gym.Env) -> dict[str, float]:
         w_sensor = np.asarray(info["w_sensor"], dtype=np.float64).reshape(-1)
         process["max_abs_w_m"] = float(np.max(np.abs(w_sensor))) if w_sensor.size else float("nan")
 
+    process["interval_peak_m"] = info["max_displacement_m"]
+    process["nominal_removed_volume_mm3"] = info["nominal_removed_volume_mm3"]
+    if "pass_step_progress" in info:
+        process["nominal_mrr_mm3_s"] = (
+            1000 * plant._pass_length_m * info["pass_step_progress"]
+            * info["ap_mm"] * info["ae_mm"] / env.unwrapped._step_dt
+        )
     if "F_total_N" in info:
         f_total = np.asarray(info["F_total_N"], dtype=np.float64).reshape(-1)
         if f_total.size >= 3:
@@ -690,7 +709,11 @@ def main() -> int:
         help="Load final_<seed>.zip instead of best eval checkpoint (default: best_model.zip)",
     )
 
+    parser.add_argument("--trace-scenarios", type=int, default=None,
+                        help="Save trajectories for the first K scenarios. Others retain final samples and full metrics.")
     args = parser.parse_args()
+    if args.trace_scenarios is not None and args.trace_scenarios < 0:
+        raise SystemExit("--trace-scenarios must be nonnegative.")
 
     if args.n_episodes <= 0:
         raise SystemExit("--n-episodes must be positive.")
@@ -867,6 +890,11 @@ def main() -> int:
             env_kwargs.update(overrides)
 
         env = make_registered_plate_env(_env_id=args.env_id, **env_kwargs)
+        if settings["history_steps"] > 1:
+            from custom_rl.ppo_history import DecisionHistory, WindowGRU
+            if isinstance(model.policy.features_extractor, WindowGRU) != (settings["encoder"] == "gru"):
+                raise ValueError("Policy extractor disagrees with training_config.json")
+            env = DecisionHistory(env, settings["history_steps"], args.policy_hold_env_steps)
         _assert_model_env_compatible(model, env, model_path)
 
         actual_max_steps = getattr(env.unwrapped, "max_episode_steps", None)
@@ -879,6 +907,8 @@ def main() -> int:
         max_steps = int(settings["max_episode_steps"] or actual_max_steps)
         metadata = _get_metadata(env, max_steps, settings["reward"])
         metadata["env_id"] = args.env_id
+        metadata["encoder"] = settings["encoder"]
+        metadata["history_steps"] = settings["history_steps"]
         metadata["training_seed"] = int(seed)
         metadata["checkpoint_path"] = str(model_path)
         metadata["checkpoint_sha256"] = _file_sha256(model_path)
@@ -930,6 +960,7 @@ def main() -> int:
             ("dynamics_uncertainty_std", training_env.get("dynamics_uncertainty_std"), settings["dynamics_uncertainty_std"]),
             ("randomize_y0", training_env.get("randomize_y0"), settings["randomize_y0"]),
             ("controller_hold_env_steps", training_env.get("controller_hold_env_steps"), settings["controller_hold_env_steps"]),
+            ("pass_rate_weight", training_kwargs.get("pass_rate_weight"), env_kwargs.get("pass_rate_weight")),
             ("omega_cost_weight", training_kwargs.get("omega_cost_weight"), env_kwargs.get("omega_cost_weight")),
             ("pass_completion_bonus", training_kwargs.get("pass_completion_bonus"), env_kwargs.get("pass_completion_bonus")),
             ("running_reward_scale", training_kwargs.get("running_reward_scale"), env_kwargs.get("running_reward_scale")),
@@ -1017,6 +1048,7 @@ def main() -> int:
         metadata["eval_n_episodes"] = int(args.n_episodes)
         metadata["eval_n_mc"] = int(args.n_mc)
         metadata["trajectory_record_every"] = int(args.record_every)
+        metadata["trace_scenarios"] = args.trace_scenarios
         metadata["full_step_metrics"] = True
         metadata["recording_warning"] = (
             "Subsampled trajectories are not suitable for spectral inference or transient peak estimation. "
@@ -1033,6 +1065,7 @@ def main() -> int:
         trajectories: list[dict[str, Any]] = []
 
         for ep in range(args.n_episodes):
+            trace = args.trace_scenarios is None or ep < args.trace_scenarios
             mc_runs: list[dict[str, Any]] = []
             episode_y_line = _episode_y_line(
                 env, args, randomize_y0=settings["randomize_y0"], episode=ep
@@ -1124,7 +1157,8 @@ def main() -> int:
                     action_times.append(float(sim_time))
 
                     obs, reward, terminated, truncated, info = env.step(action_arr)
-                    obs_arr = np.asarray(obs, dtype=np.float64).reshape(-1)
+                    raw = env.raw_obs if settings["history_steps"] > 1 else obs
+                    obs_arr = np.asarray(raw, dtype=np.float64).reshape(-1)
                     if not np.all(np.isfinite(obs_arr)):
                         raise RuntimeError(f"Environment produced non-finite observation at episode {ep}, MC {mc}.")
 
@@ -1162,11 +1196,8 @@ def main() -> int:
 
                     # Preserve the last sample as well as regular sampled steps;
                     # post-step samples correspond to post-step physical times.
-                    save_step = (
-                        args.record_every == 1
-                        or fair_eval_step == 1
-                        or fair_eval_step % args.record_every == 0
-                        or bool(terminated or truncated)
+                    save_step = bool(terminated or truncated) or (
+                        trace and (fair_eval_step == 1 or fair_eval_step % args.record_every == 0)
                     )
                     if save_step:
                         observations.append(obs_arr.tolist())
@@ -1237,7 +1268,8 @@ def main() -> int:
                         settings["gamma_per_env_step"]
                     ),
                     "recorded_length": int(len(rewards)),
-                    "rewards_are_subsampled": bool(args.record_every > 1),
+                    "terminal_sample_only": not trace,
+                    "rewards_are_subsampled": not trace or args.record_every > 1,
                     "terminated": bool(terminated_final),
                     "truncated": bool(truncated_final),
                     "pass_completed": bool(pass_completed_final),
@@ -1249,6 +1281,9 @@ def main() -> int:
                 run["summary"]["nominal_removed_volume_mm3"] = nominal_volume_mm3
                 run["summary"]["mean_nominal_mrr_mm3_s"] = float(
                     nominal_volume_mm3 / run["summary"]["duration_s"])
+                run["summary"]["qualified_mrr_mm3_s"] = (
+                    run["summary"]["mean_nominal_mrr_mm3_s"] if pass_completed_final else 0.0
+                )
                 run["summary"]["rms_w_m"] = float(np.sqrt(full_w_sum_sq / full_w_count)) if full_w_count else float("nan")
                 run["summary"]["max_abs_w_m"] = float(full_w_max) if full_w_count else float("nan")
                 run["summary"]["rms_force_N"] = float(np.sqrt(full_force_sum_sq / full_force_count)) if full_force_count else float("nan")
@@ -1281,7 +1316,7 @@ def main() -> int:
                 sum(r["summary"]["duration_s"] >= t for r in mc_runs)
                 for t in mc_summary["support_time_s"]
             ]
-            if args.n_mc > 1 and mc_runs:
+            if trace and args.n_mc > 1 and mc_runs:
                 w_series: list[np.ndarray] = []
                 times_runs: list[np.ndarray] = []
                 for run in mc_runs:
@@ -1342,7 +1377,13 @@ def main() -> int:
         out_path = out_dir / f"trajectories_seed{seed}.json"
         staged_path = stage_dir / out_path.name
         with staged_path.open("w", encoding="utf-8") as f:
-            json.dump(_to_jsonable(trajectories), f, indent=None, allow_nan=False)
+            f.write("[")
+            for index, episode in enumerate(trajectories):
+                if index:
+                    f.write(",")
+                json.dump(_to_jsonable(episode), f, allow_nan=False)
+            f.write("]")
+        trajectories.clear()
 
         manifest_models.append({
             "training_seed": int(seed),
@@ -1367,7 +1408,10 @@ def main() -> int:
         return 1
 
     manifest = {
-        "schema_version": 2,
+        "schema_version": 3,
+        "encoder": settings["encoder"],
+        "history_steps": settings["history_steps"],
+        "evaluation_env_kwargs": env_kwargs,
         "created_at": __import__("datetime").datetime.now().astimezone().isoformat(),
         "model_dir": str(model_dir),
         "output_dir": str(out_dir),
@@ -1429,6 +1473,7 @@ def main() -> int:
                     "pass_progress": summ["final_pass_progress"],
                     "nominal_removed_volume_mm3": summ["nominal_removed_volume_mm3"],
                     "mean_nominal_mrr_mm3_s": summ["mean_nominal_mrr_mm3_s"],
+                    "qualified_mrr_mm3_s": summ["qualified_mrr_mm3_s"],
                     "pass_completed": summ["pass_completed"],
                     "terminated": run["terminated"],
                     "truncated": run["truncated"],
@@ -1436,7 +1481,7 @@ def main() -> int:
                 })
             row = {"training_seed": seed, "scenario_index": episode["episode"], "n_mc": len(summaries)}
             for name in ("return", "duration_s", "nominal_removed_volume_mm3",
-                         "mean_nominal_mrr_mm3_s", "rms_w_m", "max_abs_w_m",
+                         "mean_nominal_mrr_mm3_s", "qualified_mrr_mm3_s", "rms_w_m", "max_abs_w_m",
                          "rms_force_N", "peak_force_N", "spindle_speed_total_variation_rpm",
                          "depth_total_variation_mm", "inference_mean_wall_ms",
                          "final_feed_progress", "final_pass_progress"):

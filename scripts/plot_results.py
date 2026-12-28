@@ -801,6 +801,9 @@ def plot_action_trajectories(
 
 PROCESS_PLOT_SPECS = [
     ("cutter_x", "Cutter x-position (m)"),
+    ("nominal_mrr_mm3_s", "Interval nominal MRR (mm³/s)"),
+    ("nominal_removed_volume_mm3", "Cumulative nominal volume (mm³)"),
+    ("interval_peak_m", "Interval sensor peak (m)"),
 
     ("feed_progress", "Feed progress"),
 
@@ -1276,13 +1279,15 @@ def plot_physical_outcomes(traj_dir: Path, out_dir: Path, seeds: list[int]) -> N
             )
     if len(rows_by_seed) > 1 and not conditions_matched:
         print("Physical outcomes warning: scenarios could not be verified as paired across seeds; figure labels them as unpaired.")
-    fig, axs = plt.subplots(2, 2, figsize=(11.2, 7.2), sharex=False)
+    fig, axs = plt.subplots(3, 2, figsize=(11.2, 10), sharex=False)
     progress = "pass" if "final_pass_progress_mean" in all_rows[0] else "feed"
     spec = [
         ("rms_w_m_mean", "rms_w_m_sample_sd", 1e6, "MC-mean sensor displacement RMS (µm)"),
         ("max_abs_w_m_mean", "max_abs_w_m_sample_sd", 1e6, "MC-mean peak |displacement| (µm)"),
         (f"final_{progress}_progress_mean", f"final_{progress}_progress_sample_sd", 100.0, f"Final {progress} progress (%)"),
         ("pass_completion_fraction", None, 100.0, "Pass completion (%)"),
+        ("mean_nominal_mrr_mm3_s_mean", "mean_nominal_mrr_mm3_s_sample_sd", 1., "Observed nominal MRR (mm³/s)"),
+        ("qualified_mrr_mm3_s_mean", "qualified_mrr_mm3_s_sample_sd", 1., "MRR with incomplete passes scored zero (mm³/s)"),
     ]
     colors = plt.rcParams["axes.prop_cycle"].by_key().get("color", ["C0", "C1", "C2"])
     sorted_seeds = sorted(rows_by_seed)
@@ -1316,7 +1321,7 @@ def plot_physical_outcomes(traj_dir: Path, out_dir: Path, seeds: list[int]) -> N
         ax.set_xlabel("Held-out scenario" + (" index" if conditions_matched else " index (unpaired)"))
         ax.set_ylabel(ylabel)
         ax.grid(True, alpha=0.25)
-        if idx == 3:
+        if idx in (2, 3):
             ax.set_ylim(-5, 105)
         ax.set_xticks(sorted({int(row["scenario_index"]) for rows in rows_by_seed.values() for row in rows}))
     axs.ravel()[0].legend(frameon=False, fontsize=8)
@@ -1368,7 +1373,9 @@ def plot_reliability_selection(log_dir: Path, out_dir: Path, seeds: list[int]) -
         ("pass_completion_rate", "Pass completion rate", (0.0, 1.05)),
         ("safety_termination_rate", "Safety-termination rate", (0.0, 1.05)),
         ("median_completed_volume_mm3", "Median swept volume of completed passes [mm³]", None),
-        ("median_progress", "Median final feed progress", (0.0, 1.05)),
+        ("median_progress", "Median final pass progress", (0.0, 1.05)),
+        ("median_completed_mrr_mm3_s", "Completed passes · median nominal MRR (mm³/s)", None),
+        ("median_completed_rms_w_m", "Completed passes · median sensor RMS (m)", None),
     ]
     histories = {}
     for seed in seeds:
@@ -1389,7 +1396,7 @@ def plot_reliability_selection(log_dir: Path, out_dir: Path, seeds: list[int]) -
         print("No reliability metrics found; reliability plot skipped.")
         return
 
-    fig, axes = plt.subplots(2, 2, figsize=(12, 8), sharex=True)
+    fig, axes = plt.subplots(3, 2, figsize=(12, 10), sharex=True)
     colors = plt.rcParams["axes.prop_cycle"].by_key().get("color", [f"C{i}" for i in range(10)])
     for ax, (key, title, ylim) in zip(axes.reshape(-1), specs):
         plotted = False
@@ -1398,7 +1405,7 @@ def plot_reliability_selection(log_dir: Path, out_dir: Path, seeds: list[int]) -
             if key not in h:
                 continue
             y = h[key]
-            if key == "median_completed_volume_mm3":
+            if key.startswith("median_completed_"):
                 if "pass_completion_rate" not in h:
                     continue
                 y = np.where(h["pass_completion_rate"] > 0, y, np.nan)

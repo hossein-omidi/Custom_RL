@@ -47,27 +47,28 @@ noise:
   randomize_y0: true
 
 # ---------------------------------------------------------------------------
-# Reward gains / weights (propagated into trainer AND MPC)
+# PPO reward. All contributions scaled by 1/200 vs original study units
+# (terminal amounts, production coefficients and running multiplier).
 # Mode files may override productivity_weight etc.
 # ---------------------------------------------------------------------------
 reward:
-  w_weight: 0.4
+  w_weight: 0.15
   wdot_weight: 0.02
   w_scale: 1.5e-3
   wdot_scale: 1.0
   action_weight: 0.0
   negative_ap_weight: 2.0
   ap_action_weight: 0.0
-  alive_bonus: 0.0
+  alive_bonus: -0.012  # -0.0025 reward/s after scaling at 1 ms
   require_physical_info: true
   w_clip: null
   wdot_clip: null
   ap_productive_target: 0.5
   include_ae_in_productivity: true
-  omega_cost_weight: 0.0  # ablate against 0.005 and legacy 2.0
-  termination_penalty: 1000
-  truncation_penalty: 425
-  pass_completion_bonus: 200
+  omega_cost_weight: 0.005  # dimensionless speed proxy, not electrical energy
+  termination_penalty: 5.0
+  truncation_penalty: 2.125
+  pass_completion_bonus: 1.0
   failure_progress_penalty_weight: 1.0
   productivity_gate_enabled: true
   productivity_w_gate: 1.5e-3
@@ -75,7 +76,7 @@ reward:
   productivity_wdot_gate_weight: 0.05
   productivity_gate_power: 2.0
   productivity_gate_min: 0.1
-  running_reward_scale: 0.041666666666666664   # 1/24
+  running_reward_scale: 0.00020833333333333335   # 1/(24*200)
 
 # ---------------------------------------------------------------------------
 # PPO / training hyperparameters
@@ -92,6 +93,9 @@ train:
   n_steps: 4096
   batch_size: 512
   n_epochs: 8
+  encoder: mlp  # mlp, stack, gru
+  target_kl: 0.02
+  log_std_init: -1.0
   gamma: null                 # null => preserve 1 ms physical horizon
   gae_lambda: null
   clip_range: 0.20

@@ -25,6 +25,7 @@ NOISE_KEYS = frozenset({
     "initial_eta_std", "initial_etad_std", "randomize_y0",
 })
 REWARD_KEYS = frozenset({
+    "pass_rate_weight",
     "w_weight", "wdot_weight", "w_scale", "wdot_scale", "action_weight",
     "negative_ap_weight", "ap_action_weight", "alive_bonus", "require_physical_info",
     "w_clip", "wdot_clip", "ap_productive_target", "include_ae_in_productivity",

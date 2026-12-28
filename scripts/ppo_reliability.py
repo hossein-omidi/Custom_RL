@@ -45,10 +45,11 @@ def reliability_checkpoint_rank(metrics: dict[str, float], *, finishing: bool = 
         float(metrics["pass_completion_rate"]),
         -float(metrics["safety_termination_rate"]),
         -float(metrics["truncation_rate"]),
+        metrics.get("median_completed_return", 0.0),
+        metrics.get("median_completed_mrr_mm3_s", 0.0),
         -metrics.get("median_completed_rms_w_m", 0.0) if finishing else metrics["median_completed_volume_mm3"],
-        -metrics.get("median_completed_duration_s", 0.0) if finishing else metrics.get("median_completed_mrr_mm3_s", 0.0),
-        -metrics["mean_max_displacement_m"],
         float(metrics["median_progress"]),
+        -metrics["mean_max_displacement_m"],
         float(metrics["mean_return"]),
     )
 

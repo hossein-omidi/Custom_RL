@@ -250,8 +250,8 @@ def _validate_reward_numbers(reward):
 class DenseProductivePlateReward:
     """Reward accepted cutting progress and penalize measured vibration.
 
-    Roughing credits normalized swept volume. Finishing credits distance weighted
-    by spindle speed at a known axial depth, independent of its magnitude.
+    Configured PPO credits nominal swept volume plus completed-pass mean
+    removal rate. At fixed depth the volume fraction equals travel progress.
     """
 
     def __init__(
@@ -300,6 +300,7 @@ class DenseProductivePlateReward:
         eta_dot_weight: float | None = None,
         eta_scale: float | None = None,
         eta_dot_scale: float | None = None,
+        pass_rate_weight: float | None = None,
     ):
         # Old names -> new face-milling names.
         if ac_min is not None:
@@ -327,6 +328,8 @@ class DenseProductivePlateReward:
         self.wdot_weight = float(wdot_weight)
         self.action_weight = float(action_weight)
         self.productivity_weight = float(productivity_weight)
+        # Missing on old checkpoints: replay their original finishing reward.
+        self.pass_rate_weight = None if pass_rate_weight is None else float(pass_rate_weight)
         self.running_reward_scale = float(running_reward_scale)
         if not np.isfinite(self.running_reward_scale) or self.running_reward_scale < 0.0:
             raise ValueError("running_reward_scale must be finite and non-negative.")
@@ -491,6 +494,8 @@ class DenseProductivePlateReward:
         # depth out and credits throughput via the physical speed ratio.
         step_progress = info.get("pass_step_progress")
         physical_speed_ratio = omega / self.omega_max
+        if self.pass_rate_weight is not None and step_progress is None:
+            raise ValueError("Pass-rate reward requires plant progress diagnostics")
         if step_progress is None:
             # Standalone reward users without pass kinematics use normalized MRR.
             ae_ratio = ae / self.ae_default if has_ae_action and self.include_ae_in_productivity else 1.0
@@ -502,7 +507,9 @@ class DenseProductivePlateReward:
                 else float(step_progress) * max(ap, 0.0) / self.ap_max
             )
         else:
-            raw_productivity_score = float(step_progress) * physical_speed_ratio
+            raw_productivity_score = float(step_progress)
+            if self.pass_rate_weight is None:
+                raw_productivity_score *= physical_speed_ratio
         productivity_gate = _productivity_vibration_gate(
             w_rms=w_rms,
             wdot_rms=wdot_rms,
@@ -541,7 +548,7 @@ class DenseProductivePlateReward:
         # remain in their configured physical reward units and are not scaled.
         reward = self.running_reward_scale * running_reward_unscaled + productivity_credit
 
-        terminal_adjustment, terminal_terms = _terminal_adjustment(
+        _, terminal_terms = _terminal_adjustment(
             terminated=bool(terminated),
             truncated=bool(truncated),
             info=info,
@@ -550,7 +557,17 @@ class DenseProductivePlateReward:
             pass_completion_bonus=self.pass_completion_bonus,
             failure_progress_penalty_weight=self.failure_progress_penalty_weight,
         )
-        reward += terminal_adjustment
+        # Credit mean MRR exactly once, and only on a qualified safe pass.
+        rate_credit = 0.0
+        if self.pass_rate_weight is not None and terminated and _pass_completed(info):
+            ratio = float(info["pass_mrr_fraction"])
+            if not np.isfinite(ratio) or not 0 <= ratio <= 1 + 1e-8:
+                raise FloatingPointError("Invalid normalized completed-pass removal rate")
+            rate_credit = self.pass_rate_weight * ratio
+            terminal_terms["terminal_bonus"] += rate_credit
+            terminal_terms["terminal_adjustment"] += rate_credit
+        terminal_terms["pass_rate_credit"] = rate_credit
+        reward += terminal_terms["terminal_adjustment"]
 
         self.last_reward_terms = {
             "vibration_w_cost": float(w_cost),
