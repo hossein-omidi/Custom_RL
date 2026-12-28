@@ -24,7 +24,8 @@ class PhaseSimulator:
     No physical clock drives propagation or random sampling.
     """
 
-    def __init__(self, plant, *, steps=400, events=40, noise=(0., 0.), regeneration=True):
+    def __init__(self, plant, *, steps=400, events=40, noise=(0., 0.), regeneration=True,
+                 depth_bounds=None):
         self.regeneration = regeneration
         self.plant = b = plant
         self.force = f = b.force_module
@@ -47,11 +48,33 @@ class PhaseSimulator:
         # Passing this necessary screen does not certify nonlinear accuracy.
         if p/steps*np.max(f.omega_vec)/b.omega_min >= np.sqrt(8):
             raise ValueError("Refine angular grid for highest structural frequency")
+        if not np.isfinite(b.w_limit) or b.w_limit <= 0:
+            raise ValueError("Positive finite displacement limit required")
+        # Operational bounds may narrow, but never extend, the physical plant.
+        self.depth_bounds = None if depth_bounds is None else tuple(map(float, depth_bounds))
+        if self.depth_bounds is not None:
+            lo, hi = self.depth_bounds
+            if not b.ap_min <= lo <= hi <= b.ap_max:
+                raise ValueError("Operational depth bounds outside physical plant")
         self.events = events
+        self.event_width = p / events
         self.feed = b.feed_per_tooth_mm / (1000*p)
         if not self.feed > 0:
             raise ValueError("Positive feed required")
+        if not 0 <= b.x0_cutter < b.L1:
+            raise ValueError("Phase centre-contact plant must start on the plate")
         self.end = b._pass_feed_end_m / self.feed
+        ratio = self.end / self.event_width
+        nearest = round(ratio)
+        # Collapse only floating-point roundoff at an exact encoder event.
+        # Do not add a spurious near-zero interval or drop a genuine partial one.
+        coordinate_scale = max(abs(b.L1), abs(b.x0_cutter), abs(b.x_pass_end_m))
+        tolerance = 8 * max(np.spacing(ratio),
+                            np.spacing(coordinate_scale) / (self.feed * self.event_width))
+        self.event_count = (
+            nearest if nearest > 0 and abs(ratio - nearest) <= tolerance
+            else int(np.ceil(ratio))
+        )
         # Avoid very short duplicate segments when an edge lies on the grid.
         grid = np.linspace(0., p, steps+1)
         edges = (np.asarray(f.entry_exit_angles(b.ae_default))-f.theta0) % p
@@ -75,6 +98,9 @@ class PhaseSimulator:
         opts = {} if y_cutter is None else {'y_cutter': y_cutter}
         x, info = self.plant.reset(np.random.default_rng(init), opts)
         self.fixed = info.get('ap_fixed_mm')
+        if not self.plant.control_ap and self.depth_bounds is not None:
+            if self.depth_bounds != (self.fixed, self.fixed):
+                raise ValueError("Finishing operational bounds must equal the fixed depth")
         self.x = x if x0 is None else np.array(x0, dtype=float, copy=True)
         if self.x.shape != x.shape or not np.isfinite(self.x).all():
             raise ValueError("Invalid interleaved modal initial state")
@@ -158,14 +184,22 @@ class PhaseSimulator:
         omega, ap = float(omega), float(ap if b.control_ap else self.fixed)
         if not (b.omega_min <= omega <= b.omega_max and b.ap_min <= ap <= b.ap_max):
             raise ValueError("Command outside physical limits")
+        if self.depth_bounds is not None and not self.depth_bounds[0] <= ap <= self.depth_bounds[1]:
+            raise ValueError("Command outside operational depth bounds")
+        if self.index >= self.event_count:
+            raise RuntimeError("Encoder interval outside machining pass")
         tooth, j = divmod(self.index, self.events)
         # Optional modal acceleration in m/s^2, iid per angular event.
         d = b.dynamics_uncertainty_std*self.drive.standard_normal(b.K)
         self.event_force = None
         peak = self._peak()
         self.reason = 'incomplete_advance'  # require reset after numerical failure
-        for node in self.mesh[self.stops[j]+1:self.stops[j+1]+1]:
-            self._segment(min(self.end, tooth*self.pitch+node), omega, ap, d)
+        nodes = self.mesh[self.stops[j]+1:self.stops[j+1]+1]
+        for i, node in enumerate(nodes):
+            end = min(self.end, tooth*self.pitch+node)
+            if self.index == self.event_count-1 and i == len(nodes)-1:
+                end = self.end  # exact shared terminal phase, including roundoff
+            self._segment(end, omega, ap, d)
             peak = max(peak, self._peak())
             if self.reason == 'displacement_limit':
                 break

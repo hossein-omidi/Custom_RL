@@ -71,9 +71,9 @@ class Model:
         if P.shape != (4, 3) or np.linalg.cond(P) > 1e4:
             raise ValueError("Poor sensor conditioning for retained modes")
         self.pin = np.linalg.pinv(P)
-        self.h = sim.pitch / sim.events
+        self.h = sim.event_width
         self.n = 6 + order
-        self.last = int(np.ceil(sim.end / self.h - 1e-10)) - 1
+        self.last = sim.event_count - 1
         self.tail = sim.end - self.last * self.h
         if max(b.omega_vec[s]) * self.h / (b.omega_min * substeps) > 0.7:
             raise ValueError("Refine prediction substeps for selected modes")
@@ -272,8 +272,11 @@ class Estimator:
             raise ValueError("Expected one complete encoder interval")
         omega, depth = sample.applied
         b = m.b
-        if not (b.omega_min <= omega <= b.omega_max and b.ap_min <= depth <= b.ap_max):
+        lo, hi = m.sim.depth_bounds or (b.ap_min, b.ap_max)
+        if not (b.omega_min <= omega <= b.omega_max and lo <= depth <= hi):
             raise ValueError("Invalid applied input")
+        if not b.control_ap and depth != m.sim.fixed:
+            raise ValueError("Applied finishing depth differs from fixed depth")
         q = m.pin @ sample.y[:4]
         q0, v0 = m.pin @ self.window[-1][:4], m.pin @ self.window[-1][4:]
         v = m.pin @ sample.y[4:]
@@ -410,6 +413,8 @@ class Controller:
             settings if settings is not None else EconomicSettings.for_mode(b.control_ap)
         )
         self.depth_low, self.depth_high = c.bounds(b, self.prev[1])
+        if m.sim.depth_bounds is not None and m.sim.depth_bounds != (self.depth_low, self.depth_high):
+            raise ValueError("Simulator and NMPC operational depth bounds differ")
         if not self.depth_low <= self.prev[1] <= self.depth_high:
             raise ValueError("Initial/applied depth must satisfy the productive depth range")
         self.lower = np.array([b.omega_min, self.depth_low])

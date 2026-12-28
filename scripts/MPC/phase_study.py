@@ -52,15 +52,21 @@ def run(cfg, closed):
         randomize_ap=False,
         dynamics_uncertainty_std=cfg.disturbance,
     )
-    s = StudyPlant(b, steps=cfg.steps, events=cfg.events, noise=cfg.noise, regeneration=regen)
+    settings = settings_from_config(cfg)
+    depth_range = settings.bounds(b, cfg.depth)
+    # A standalone open-loop baseline may intentionally use a depth outside
+    # the controller's productive range. Paired runs share operational limits.
+    enforce = (closed or not rough or getattr(cfg, "loop", None) == "paired"
+               or getattr(cfg, "min_depth", None) is not None
+               or getattr(cfg, "max_depth", None) is not None)
+    s = StudyPlant(b, steps=cfg.steps, events=cfg.events, noise=cfg.noise,
+                   regeneration=regen, depth_bounds=depth_range if enforce else None)
     y = s.reset(cfg.seed, y_cutter=cfg.line)
     u = np.array([cfg.rpm * np.pi / 30, cfg.depth])
     if not (b.omega_min <= u[0] <= b.omega_max and 0 < u[1] and b.ap_min <= u[1] <= b.ap_max):
         raise ValueError("Invalid starting command")
     initial = u.copy()
-    settings = settings_from_config(cfg)
-    depth_range = settings.bounds(b, cfg.depth)
-    if closed and not depth_range[0] <= cfg.depth <= depth_range[1]:
+    if enforce and not depth_range[0] <= cfg.depth <= depth_range[1]:
         raise ValueError("Start roughing within --min-depth and --max-depth")
     m = None
     if closed and not y.reason:
@@ -140,6 +146,20 @@ def run(cfg, closed):
         )
     return dict(
         economic_settings=vars(settings) if closed else None,
+        plant_settings=dict(
+            length_m=b.L1, width_m=b.L2, thickness_m=b.h,
+            feed_per_tooth_mm=b.feed_per_tooth_mm, radial_width_mm=b.ae_default,
+            speed_bounds_rad_s=[b.omega_min, b.omega_max],
+            physical_depth_bounds_mm=[b.ap_min, b.ap_max],
+            enforced_depth_bounds_mm=s.depth_bounds,
+            sensor_points_m=np.asarray(b.sensor_points).tolist(),
+            cutter_line_m=b.y_cutter,
+            pass_travel_m=b._pass_length_m,
+            pass_phase_rad=s.end,
+            pass_events=s.event_count,
+            event_width_rad=s.event_width,
+            plant_modal_frequencies_hz=(b.omega_vec / (2 * np.pi)).tolist(),
+        ),
         productive_depth_floor_mm=depth_range[0],
         productive_depth_cap_mm=depth_range[1],
         teeth=int(b.N),

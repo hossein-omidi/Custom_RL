@@ -1,0 +1,255 @@
+diff --git a/custom_rl/plants/phase_simulator.py b/custom_rl/plants/phase_simulator.py
+index a6efed0..6a6e16f 100644
+--- a/custom_rl/plants/phase_simulator.py
++++ b/custom_rl/plants/phase_simulator.py
+@@ -24,7 +24,8 @@ class PhaseSimulator:
+     No physical clock drives propagation or random sampling.
+     """
+ 
+-    def __init__(self, plant, *, steps=400, events=40, noise=(0., 0.), regeneration=True):
++    def __init__(self, plant, *, steps=400, events=40, noise=(0., 0.), regeneration=True,
++                 depth_bounds=None):
+         self.regeneration = regeneration
+         self.plant = b = plant
+         self.force = f = b.force_module
+@@ -47,11 +48,33 @@ class PhaseSimulator:
+         # Passing this necessary screen does not certify nonlinear accuracy.
+         if p/steps*np.max(f.omega_vec)/b.omega_min >= np.sqrt(8):
+             raise ValueError("Refine angular grid for highest structural frequency")
++        if not np.isfinite(b.w_limit) or b.w_limit <= 0:
++            raise ValueError("Positive finite displacement limit required")
++        # Operational bounds may narrow, but never extend, the physical plant.
++        self.depth_bounds = None if depth_bounds is None else tuple(map(float, depth_bounds))
++        if self.depth_bounds is not None:
++            lo, hi = self.depth_bounds
++            if not b.ap_min <= lo <= hi <= b.ap_max:
++                raise ValueError("Operational depth bounds outside physical plant")
+         self.events = events
++        self.event_width = p / events
+         self.feed = b.feed_per_tooth_mm / (1000*p)
+         if not self.feed > 0:
+             raise ValueError("Positive feed required")
++        if not 0 <= b.x0_cutter < b.L1:
++            raise ValueError("Phase centre-contact plant must start on the plate")
+         self.end = b._pass_feed_end_m / self.feed
++        ratio = self.end / self.event_width
++        nearest = round(ratio)
++        # Collapse only floating-point roundoff at an exact encoder event.
++        # Do not add a spurious near-zero interval or drop a genuine partial one.
++        coordinate_scale = max(abs(b.L1), abs(b.x0_cutter), abs(b.x_pass_end_m))
++        tolerance = 8 * max(np.spacing(ratio),
++                            np.spacing(coordinate_scale) / (self.feed * self.event_width))
++        self.event_count = (
++            nearest if nearest > 0 and abs(ratio - nearest) <= tolerance
++            else int(np.ceil(ratio))
++        )
+         # Avoid very short duplicate segments when an edge lies on the grid.
+         grid = np.linspace(0., p, steps+1)
+         edges = (np.asarray(f.entry_exit_angles(b.ae_default))-f.theta0) % p
+@@ -75,6 +98,9 @@ class PhaseSimulator:
+         opts = {} if y_cutter is None else {'y_cutter': y_cutter}
+         x, info = self.plant.reset(np.random.default_rng(init), opts)
+         self.fixed = info.get('ap_fixed_mm')
++        if not self.plant.control_ap and self.depth_bounds is not None:
++            if self.depth_bounds != (self.fixed, self.fixed):
++                raise ValueError("Finishing operational bounds must equal the fixed depth")
+         self.x = x if x0 is None else np.array(x0, dtype=float, copy=True)
+         if self.x.shape != x.shape or not np.isfinite(self.x).all():
+             raise ValueError("Invalid interleaved modal initial state")
+@@ -158,14 +184,22 @@ class PhaseSimulator:
+         omega, ap = float(omega), float(ap if b.control_ap else self.fixed)
+         if not (b.omega_min <= omega <= b.omega_max and b.ap_min <= ap <= b.ap_max):
+             raise ValueError("Command outside physical limits")
++        if self.depth_bounds is not None and not self.depth_bounds[0] <= ap <= self.depth_bounds[1]:
++            raise ValueError("Command outside operational depth bounds")
++        if self.index >= self.event_count:
++            raise RuntimeError("Encoder interval outside machining pass")
+         tooth, j = divmod(self.index, self.events)
+         # Optional modal acceleration in m/s^2, iid per angular event.
+         d = b.dynamics_uncertainty_std*self.drive.standard_normal(b.K)
+         self.event_force = None
+         peak = self._peak()
+         self.reason = 'incomplete_advance'  # require reset after numerical failure
+-        for node in self.mesh[self.stops[j]+1:self.stops[j+1]+1]:
+-            self._segment(min(self.end, tooth*self.pitch+node), omega, ap, d)
++        nodes = self.mesh[self.stops[j]+1:self.stops[j+1]+1]
++        for i, node in enumerate(nodes):
++            end = min(self.end, tooth*self.pitch+node)
++            if self.index == self.event_count-1 and i == len(nodes)-1:
++                end = self.end  # exact shared terminal phase, including roundoff
++            self._segment(end, omega, ap, d)
+             peak = max(peak, self._peak())
+             if self.reason == 'displacement_limit':
+                 break
+diff --git a/scripts/MPC/phase_control.py b/scripts/MPC/phase_control.py
+index 36e2c4b..f2c874b 100644
+--- a/scripts/MPC/phase_control.py
++++ b/scripts/MPC/phase_control.py
+@@ -71,9 +71,9 @@ class Model:
+         if P.shape != (4, 3) or np.linalg.cond(P) > 1e4:
+             raise ValueError("Poor sensor conditioning for retained modes")
+         self.pin = np.linalg.pinv(P)
+-        self.h = sim.pitch / sim.events
++        self.h = sim.event_width
+         self.n = 6 + order
+-        self.last = int(np.ceil(sim.end / self.h - 1e-10)) - 1
++        self.last = sim.event_count - 1
+         self.tail = sim.end - self.last * self.h
+         if max(b.omega_vec[s]) * self.h / (b.omega_min * substeps) > 0.7:
+             raise ValueError("Refine prediction substeps for selected modes")
+@@ -272,8 +272,11 @@ class Estimator:
+             raise ValueError("Expected one complete encoder interval")
+         omega, depth = sample.applied
+         b = m.b
+-        if not (b.omega_min <= omega <= b.omega_max and b.ap_min <= depth <= b.ap_max):
++        lo, hi = m.sim.depth_bounds or (b.ap_min, b.ap_max)
++        if not (b.omega_min <= omega <= b.omega_max and lo <= depth <= hi):
+             raise ValueError("Invalid applied input")
++        if not b.control_ap and depth != m.sim.fixed:
++            raise ValueError("Applied finishing depth differs from fixed depth")
+         q = m.pin @ sample.y[:4]
+         q0, v0 = m.pin @ self.window[-1][:4], m.pin @ self.window[-1][4:]
+         v = m.pin @ sample.y[4:]
+@@ -410,6 +413,8 @@ class Controller:
+             settings if settings is not None else EconomicSettings.for_mode(b.control_ap)
+         )
+         self.depth_low, self.depth_high = c.bounds(b, self.prev[1])
++        if m.sim.depth_bounds is not None and m.sim.depth_bounds != (self.depth_low, self.depth_high):
++            raise ValueError("Simulator and NMPC operational depth bounds differ")
+         if not self.depth_low <= self.prev[1] <= self.depth_high:
+             raise ValueError("Initial/applied depth must satisfy the productive depth range")
+         self.lower = np.array([b.omega_min, self.depth_low])
+diff --git a/scripts/MPC/phase_study.py b/scripts/MPC/phase_study.py
+index 2568ec0..4c05c24 100644
+--- a/scripts/MPC/phase_study.py
++++ b/scripts/MPC/phase_study.py
+@@ -52,15 +52,21 @@ def run(cfg, closed):
+         randomize_ap=False,
+         dynamics_uncertainty_std=cfg.disturbance,
+     )
+-    s = StudyPlant(b, steps=cfg.steps, events=cfg.events, noise=cfg.noise, regeneration=regen)
++    settings = settings_from_config(cfg)
++    depth_range = settings.bounds(b, cfg.depth)
++    # A standalone open-loop baseline may intentionally use a depth outside
++    # the controller's productive range. Paired runs share operational limits.
++    enforce = (closed or not rough or getattr(cfg, "loop", None) == "paired"
++               or getattr(cfg, "min_depth", None) is not None
++               or getattr(cfg, "max_depth", None) is not None)
++    s = StudyPlant(b, steps=cfg.steps, events=cfg.events, noise=cfg.noise,
++                   regeneration=regen, depth_bounds=depth_range if enforce else None)
+     y = s.reset(cfg.seed, y_cutter=cfg.line)
+     u = np.array([cfg.rpm * np.pi / 30, cfg.depth])
+     if not (b.omega_min <= u[0] <= b.omega_max and 0 < u[1] and b.ap_min <= u[1] <= b.ap_max):
+         raise ValueError("Invalid starting command")
+     initial = u.copy()
+-    settings = settings_from_config(cfg)
+-    depth_range = settings.bounds(b, cfg.depth)
+-    if closed and not depth_range[0] <= cfg.depth <= depth_range[1]:
++    if enforce and not depth_range[0] <= cfg.depth <= depth_range[1]:
+         raise ValueError("Start roughing within --min-depth and --max-depth")
+     m = None
+     if closed and not y.reason:
+@@ -140,6 +146,20 @@ def run(cfg, closed):
+         )
+     return dict(
+         economic_settings=vars(settings) if closed else None,
++        plant_settings=dict(
++            length_m=b.L1, width_m=b.L2, thickness_m=b.h,
++            feed_per_tooth_mm=b.feed_per_tooth_mm, radial_width_mm=b.ae_default,
++            speed_bounds_rad_s=[b.omega_min, b.omega_max],
++            physical_depth_bounds_mm=[b.ap_min, b.ap_max],
++            enforced_depth_bounds_mm=s.depth_bounds,
++            sensor_points_m=np.asarray(b.sensor_points).tolist(),
++            cutter_line_m=b.y_cutter,
++            pass_travel_m=b._pass_length_m,
++            pass_phase_rad=s.end,
++            pass_events=s.event_count,
++            event_width_rad=s.event_width,
++            plant_modal_frequencies_hz=(b.omega_vec / (2 * np.pi)).tolist(),
++        ),
+         productive_depth_floor_mm=depth_range[0],
+         productive_depth_cap_mm=depth_range[1],
+         teeth=int(b.N),
+diff --git a/tests/test_phase_consistency.py b/tests/test_phase_consistency.py
+new file mode 100644
+index 0000000..a1ae378
+--- /dev/null
++++ b/tests/test_phase_consistency.py
+@@ -0,0 +1,77 @@
++"""Regression checks for shared phase and operational limits."""
++import unittest
++from types import SimpleNamespace
++
++import numpy as np
++
++from custom_rl.plants.plate import PlatePlant
++from custom_rl.plants.phase_simulator import PhaseSimulator
++from scripts.MPC.phase_control import Controller, EconomicSettings, Model
++from scripts.MPC.phase_study import run, summary
++
++POINTS = ((.83, .2), (.83, .83), (.42, .2), (.42, .83))
++
++
++class Consistency(unittest.TestCase):
++    def plant(self, **kw):
++        return PlatePlant(sensor_points=POINTS, randomize_y0=False, **kw)
++
++    def test_shared_operating_bounds(self):
++        b = self.plant()
++        s = PhaseSimulator(b, depth_bounds=(1., 12.))
++        s.reset()
++        m = Model(s)
++        self.assertEqual(s.event_count, 180000)
++        self.assertEqual(m.last + 1, s.event_count)
++        self.assertAlmostEqual(m.tail, s.event_width, places=10)
++        self.assertAlmostEqual(s.xy(s.end)[0], 0.1)
++        with self.assertRaises(ValueError):
++            s.advance(b.omega_min, .9)
++        with self.assertRaises(ValueError):
++            Controller(m, [b.omega_min, 1.], 1)  # different floor
++        c = Controller(m, [b.omega_min, 1.], 1, settings=EconomicSettings(min_depth=1., max_depth=12.))
++        u, _ = c.command(0, np.zeros(m.n))
++        y = s.advance(*u)
++        self.assertEqual(tuple(u), y.applied)
++        self.assertAlmostEqual(y.seconds * u[0], s.event_width)
++        self.assertGreaterEqual(u[1], 1.)
++        self.assertLessEqual(u[1], 12.)
++        with self.assertRaises(ValueError):
++            s.advance(b.omega_max, 12.1)
++
++    def test_exact_and_partial_terminal_agreement(self):
++        for distance, expected_events in ((0.000005, 1), (0.0000050000000000001, 1), (0.0000055, 2)):
++            b = self.plant(x_pass_end_tol=1.-distance, control_ap=False, ap_fixed=.5)
++            s = PhaseSimulator(b, depth_bounds=(.5,.5))
++            s.reset()
++            m = Model(s)
++            self.assertEqual(s.event_count, expected_events)
++            self.assertEqual(m.last + 1, s.event_count)
++            self.assertAlmostEqual(m.last*m.h + m.tail, s.end)
++            for k in range(s.event_count):
++                y = s.advance(b.omega_max)
++                self.assertEqual(y.reason, 'pass_complete' if k == m.last else None)
++            self.assertEqual(y.theta, s.end)
++            self.assertAlmostEqual(y.seconds, s.end/b.omega_max, places=13)
++
++    def test_study_bounds_metadata_and_finishing(self):
++        for mode, depth in [('roughing', 1.), ('finishing', .5)]:
++            cfg = SimpleNamespace(mode=mode, points=POINTS, rpm=2000., depth=depth,
++                                  count=3, horizon=4, steps=400, events=40, line=.2,
++                                  seed=42, noise=[0.,0.], disturbance=0.,
++                                  min_depth=1. if mode=='roughing' else None,
++                                  max_depth=12. if mode=='roughing' else None,
++                                  loop='paired')
++            a, c = (run(cfg, closed) for closed in (False, True))
++            self.assertEqual(a['plant_settings'], c['plant_settings'])
++            self.assertEqual(summary(c)['status'], 'budget')
++            expected = (1.,12.) if mode=='roughing' else (.5,.5)
++            self.assertEqual(c['plant_settings']['enforced_depth_bounds_mm'], expected)
++            self.assertTrue(np.all((c['intervals'][:,1]>=expected[0]) &
++                                   (c['intervals'][:,1]<=expected[1])))
++            if mode=='finishing':
++                self.assertTrue(np.all(c['intervals'][:,1]==depth))
++
++
++if __name__ == '__main__':
++    unittest.main()
