@@ -124,7 +124,10 @@ class Integrated(unittest.TestCase):
         np.testing.assert_array_equal(force(1, 0)[0], 0)
         x = z.copy()
         x[::2] = -phi * 0.001 / (phi @ phi)
-        self.assertLess(force(1, x=x)[2].chip_raw_mm[0], 0)
+        lost = force(1, x=x)[2]
+        self.assertTrue(lost.engagement[0])  # geometry remains engaged
+        self.assertLess(lost.chip_raw_mm[0], 0)
+        self.assertEqual(lost.chip_eff_mm[0], 0)
         np.testing.assert_array_equal(force(1, x=x)[0], 0)
         f.theta0 = np.pi / 2 - 0.4 - 0.01
         np.testing.assert_array_equal(force(1)[0], 0)

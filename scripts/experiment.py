@@ -345,7 +345,15 @@ def cmd_train(args: argparse.Namespace) -> int:
         config_path = config_path.resolve()
     if not config_path.is_file():
         raise SystemExit(f"Config not found: {config_path}")
-    cfg = _flatten_train_cfg(_load_experiment_config(config_path))
+    cfg = _load_experiment_config(config_path)
+    if "env_id" not in cfg and args.env_id is not None:
+        raw = _load_yaml(config_path)
+        parent = raw.pop("extends", None)
+        if parent is None or (config_path.parent / parent).resolve() != (_REPO_ROOT / "configs/base.yaml").resolve():
+            raise ValueError("Mode-neutral training presets must extend configs/base.yaml.")
+        mode = "finishing" if args.env_id == "CustomODEPlateFinish-v0" else "roughing"
+        cfg = _deep_merge(_load_experiment_config(_REPO_ROOT / "configs" / f"{mode}.yaml"), raw)
+    cfg = _flatten_train_cfg(cfg)
     output_root = _resolve_output_root(args.output_root or cfg.get("output_root"))
 
     before = {p.resolve() for p in list_runs(output_root)}

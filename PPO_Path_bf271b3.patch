@@ -1,0 +1,1318 @@
+diff --git a/PPO_VALIDATION.md b/PPO_VALIDATION.md
+index 0afcb23..a51d404 100644
+--- a/PPO_VALIDATION.md
++++ b/PPO_VALIDATION.md
+@@ -26,25 +26,24 @@ decisions as well as sensor RMSE on the shared interval.
+ 
+ ## Reward and modes
+ 
+-For constant radial immersion, nominal volume increment equals immersion times
+-depth times in-pass travel in mm. Roughing divides by the reference volume at
+-12 mm, finishing by the volume at its actual fixed depth. A vibration gate
+-multiplies each fraction. The continuous costs use sensor mean squares
+-integrated at accepted RK nodes and a quadratic normalized speed proxy.
+-A negative alive term charges elapsed time. A qualified completion adds one
+-plus pass_rate_weight times total nominal volume divided by total elapsed time
+-and reference MRR at maximum speed and reference depth. The two productivity
+-coefficients are 2.5 each in roughing and 0.2 each in finishing. With the
+-default 900 mm pass, a safe 1 mm constant cut at 4000 rpm without vibration
+-would earn about 1.357 and 1.340 respectively before discounting.
++For fixed radial width and feed per tooth, use applied speed s = omega/omega_max,
++and d = ap/ap_max in roughing or 1 in finishing (episode-specific normalization).
++The reward is dp*(A*s*d - B*W2 - C*V2 - D*s*s - move_weight*M) + terminal.
++W2 and V2 are sensor means of squared endpoint displacement and velocity
++normalized before squaring by 3 mm and 1 m/s respectively. Interval peaks
++still govern safety. M sums squared applied changes divided by squared actuator
++ranges over controllable axes only. First move is free. Set move_weight to
++zero for ablation (default 0.05). Keep decision cadence fixed across comparisons.
++A,B,C,D are 1,.5,.1,.015 for roughing and .25,1,.2,.05 for finishing.
++These are analytical starting points. Check independent seeds and actuator traces.
+ 
+-The roughing quota is a 0.5 mm equivalent mean depth. Zero cutting over the
+-pass fails. A local minimum depth requires an explicit positive plant.ap_min.
+-Finishing controls only speed at a fixed 1 mm. The 3 mm displacement threshold
+-applies to both configured sensors at accepted nodes. No inter-sample or
+-whole-plate bound is implied. Treat the outputs as nominal swept volume, not
+-a reconstruction of actual chip volume. Check the assumed spindle and depth
+-command bandwidth before making any claim about machining hardware.
++dp is the active travel increment divided by planned cut length, excluding
++approach and overshoot. This estimates a distance average before discounting.
++Report nominal volume / elapsed time independently for actual pass throughput.
++Success earns +1 (roughing requires 0.5 mm equivalent swept depth), physical
++failure or unproductive completion earns -5, administrative cutoff adds zero.
++Finishing samples 1–3 mm once per training episode unless pinned.
++Use a fresh run for this objective.
+ 
+ ## Full horizon and encoder comparison
+ 
+diff --git a/README.md b/README.md
+index 88dae66..cdc42ee 100644
+--- a/README.md
++++ b/README.md
+@@ -23,7 +23,9 @@ python scripts/train_ppo_unified.py --seeds 0 1 2
+ Checkpoint evaluation replays the same scenarios across checkpoints and training seeds (starting at `--callback-eval-seed`, default `10000`). Both evaluation and periodic saves run after PPO rollout updates. Evaluation includes the final updated policy even when it falls off the requested cadence. Checkpoints are ranked by qualified pass completion, safety failures, and truncations. Roughing then favors higher completed-pass volume; both modes favor lower peak vibration before progress and return. These scenarios select checkpoints; they do **not** provide an independent performance estimate.
+ 
+ - **Roughing** controls spindle speed and axial depth. A safe arrival only earns completion if the nominal swept volume meets `reward.ap_productive_target` (equivalent uniform axial depth; default 0.5 mm). Progress through the path and qualified completion are separate outcomes.
+-- **Finishing** controls spindle speed only. Use `configs/finishing.yaml` or `--env-id CustomODEPlateFinish-v0 --ap-fixed 1.0`. Depth stays constant across episodes; it drives the simulator but is normalized out of the productivity term. Held-out evaluation reuses the training depth unless explicitly overridden with `--ap` for a sensitivity run.
++- **Finishing** controls spindle speed only. Use `configs/finishing.yaml` or `--env-id CustomODEPlateFinish-v0 --ap-fixed 1.0`. By default the unified training configuration draws axial depth uniformly from 1–3 mm per episode and holds it constant for the pass; it is not supplied as an observation. It drives the force model but is normalized out of finishing productivity. `--ap-fixed 1.0` disables randomization for training; held-out evaluation samples the saved distribution once per outer scenario, with the same depth across its MC replicas and training seeds. Use `--ap` for an explicitly fixed-depth sensitivity run. The bare Gym factory retains fixed-depth behavior for legacy direct callers; pass bounds and `randomize_ap=True` explicitly to request randomization there.
++
++The PPO reward weights nominal MRR, instantaneous vibration, spindle speed and command changes by cutting progress. See [PPO_VALIDATION.md](PPO_VALIDATION.md) for formulas and checks.
+ 
+ Nominal swept volume excludes approach travel and end overshoot. It is a kinematic proxy, not measured material removal. Retrain both modes before comparing rewards or completion rates under the updated objective.
+ 
+diff --git a/configs/base.yaml b/configs/base.yaml
+index 9983d3c..3fc55f6 100644
+--- a/configs/base.yaml
++++ b/configs/base.yaml
+@@ -47,36 +47,33 @@ noise:
+   randomize_y0: true
+ 
+ # ---------------------------------------------------------------------------
+-# PPO reward. All contributions scaled by 1/200 vs original study units
+-# (terminal amounts, production coefficients and running multiplier).
+-# Mode files may override productivity_weight etc.
++# PPO reward: path-weighted nominal MRR and sensor costs +
++# sparse qualified completion, and physical failure.
++# Mode files provide the productivity/rate coefficients; legacy shaping is off.
+ # ---------------------------------------------------------------------------
+ reward:
+-  w_weight: 0.15
+-  wdot_weight: 0.02
+-  w_scale: 1.5e-3
++  path_reward: true
++  move_weight: 0.05
++  w_weight: 0.5
++  wdot_weight: 0.1
++  w_scale: 3.0e-3
+   wdot_scale: 1.0
+   action_weight: 0.0
+-  negative_ap_weight: 2.0
++  negative_ap_weight: 0.0  # applied ap is bounded by the plant
+   ap_action_weight: 0.0
+-  alive_bonus: -0.012  # -0.0025 reward/s after scaling at 1 ms
++  alive_bonus: 0.0
+   require_physical_info: true
+   w_clip: null
+   wdot_clip: null
+   ap_productive_target: 0.5
+   include_ae_in_productivity: true
+-  omega_cost_weight: 0.005  # dimensionless speed proxy, not electrical energy
++  omega_cost_weight: 0.015  # dimensionless speed proxy, not electrical energy
+   termination_penalty: 5.0
+-  truncation_penalty: 2.125
++  truncation_penalty: 0.0  # administrative timeout bootstraps
+   pass_completion_bonus: 1.0
+-  failure_progress_penalty_weight: 1.0
+-  productivity_gate_enabled: true
+-  productivity_w_gate: 1.5e-3
+-  productivity_wdot_gate: 1.0
+-  productivity_wdot_gate_weight: 0.05
+-  productivity_gate_power: 2.0
+-  productivity_gate_min: 0.1
+-  running_reward_scale: 0.00020833333333333335   # 1/(24*200)
++  failure_progress_penalty_weight: 0.0  # constant sparse failure penalty
++  productivity_gate_enabled: false  # vibration already enters the running cost and safety
++  running_reward_scale: 1.0  # path reward uses measured travel fraction
+ 
+ # ---------------------------------------------------------------------------
+ # PPO / training hyperparameters
+diff --git a/configs/finishing.yaml b/configs/finishing.yaml
+index 374636f..f4f28fe 100644
+--- a/configs/finishing.yaml
++++ b/configs/finishing.yaml
+@@ -1,11 +1,15 @@
+-# Mode II: PPO controls spindle speed at a known, constant axial depth.
++# Mode II: spindle speed only; unknown axial depth drawn once per episode.
+ extends: base.yaml
+ env_id: CustomODEPlateFinish-v0
+ reward_id: dense
+ plant:
+-  ap_max: 2.0
+-  ap_fixed: 1.0
+-# Keep a physically meaningful finishing productivity coefficient.
++  ap_min: 1.0
++  ap_max: 3.0
++  randomize_ap: true
++# Normalize productivity by the realized depth; emphasize physical vibration.
+ reward:
+-  productivity_weight: 0.2
+-  pass_rate_weight: 0.2
++  productivity_weight: 0.25
++  pass_rate_weight: 0.0
++  omega_cost_weight: 0.05
++  w_weight: 1.0
++  wdot_weight: 0.2
+diff --git a/configs/roughing.yaml b/configs/roughing.yaml
+index 19ab5da..9325318 100644
+--- a/configs/roughing.yaml
++++ b/configs/roughing.yaml
+@@ -9,8 +9,8 @@ reward_id: productive
+ # plant:
+ #   ap_max: 12.0
+ reward:
+-  productivity_weight: 2.5
+-  pass_rate_weight: 2.5
++  productivity_weight: 1.0
++  pass_rate_weight: 0.0
+ train:
+   log_std_init: -2.2  # reduce depth clipping during initial exploration
+ # noise:
+diff --git a/custom_rl/envs/ode_control_env.py b/custom_rl/envs/ode_control_env.py
+index e034af0..b911359 100644
+--- a/custom_rl/envs/ode_control_env.py
++++ b/custom_rl/envs/ode_control_env.py
+@@ -199,14 +199,17 @@ class ODEControlEnv(gym.Env):
+         # A fixed number of draws per episode keeps later episodes independent
+         # of duration and prevents sensor noise from changing the forcing.
+         root = np.random.SeedSequence(self.np_random.integers(2**32, size=4))
+-        operating, initial, self._forcing, self._process, self._measurement = (
+-            np.random.default_rng(child) for child in root.spawn(5)
++        operating, initial, self._forcing, self._process, self._measurement, depth_rng = (
++            np.random.default_rng(child) for child in root.spawn(6)
+         )
+         if hasattr(self.plant, "bind_rng"):
+             self.plant.bind_rng(self._forcing)
+         reset_options = dict(options or {})
+         if getattr(self.plant, "randomize_y0", False) and not {"y0", "y_cutter"} & reset_options.keys():
+             reset_options["y0"] = operating.uniform(self.plant.y0_min, self.plant.y0_max)
++        if (not getattr(self.plant, "control_ap", True)
++                and getattr(self.plant, "randomize_ap", False) and "ap" not in reset_options):
++            reset_options["ap"] = float(depth_rng.uniform(self.plant.ap_min, self.plant.ap_max))
+         if reset_options:
+             self._state, info = self.plant.reset(initial, options=reset_options)
+         else:
+@@ -220,6 +223,7 @@ class ODEControlEnv(gym.Env):
+         obs = self._add_obs_noise(obs)
+         obs = self._clip_obs(obs)
+ 
++        self._previous_cut_command = None
+         info = dict(info)
+         info["x_modal"] = self._state.copy()
+         if hasattr(self.plant, "modal_to_physical"):
+@@ -320,6 +324,10 @@ class ODEControlEnv(gym.Env):
+             info["interval_cost_mean_square"] = sums[2:] / self._step_dt
+             info["max_displacement_m"] = max(peak, float(np.max(np.abs(info["w_sensor"]))))
+ 
++        if getattr(self.reward_fn, "move_weight", 0):
++            info["previous_cut_command"] = self._previous_cut_command
++            self._previous_cut_command = (float(info["omega_rad_s"]), float(info["ap_mm"]))
++
+         reward = self.reward_fn(
+             t_prev,
+             x_prev,
+diff --git a/custom_rl/envs/registration.py b/custom_rl/envs/registration.py
+index eea30bc..17da741 100644
+--- a/custom_rl/envs/registration.py
++++ b/custom_rl/envs/registration.py
+@@ -50,28 +50,36 @@ DEFAULT_ENV_INITIAL_ETAD_STD = 0.0
+ DEFAULT_ENV_MODAL_DAMPING_RATIO = 0.02
+ 
+ # Reward scaling for the current flexible AL7075 face-milling task.
+-DEFAULT_REWARD_W_SCALE = 1.5e-3          # displacement cost scale (midpoint of 7.5e-4 and 2.25e-3)
++DEFAULT_REWARD_W_SCALE = DEFAULT_ENV_W_LIMIT
+ DEFAULT_REWARD_WDOT_SCALE = 1.0          # 1 m/s velocity scale
+-DEFAULT_REWARD_W_WEIGHT = 0.4
+-DEFAULT_REWARD_WDOT_WEIGHT = 0.02
++DEFAULT_REWARD_W_WEIGHT = 0.5
++DEFAULT_REWARD_WDOT_WEIGHT = 0.1
+ # Runtime reward defaults for the current roughing study.
+ # The unified PPO trainer records these coefficients explicitly in its run
+ # configuration. Its running_reward_scale scales only dense per-step terms;
+ # pass-completion and failure/truncation adjustments remain unscaled.
+-DEFAULT_REWARD_PRODUCTIVITY_WEIGHT = 500.0
+-DEFAULT_REWARD_OMEGA_COST_WEIGHT = 0.0
+-DEFAULT_REWARD_TERMINATION_PENALTY = 1000.0
+-DEFAULT_REWARD_TRUNCATION_PENALTY = 425.0
+-DEFAULT_REWARD_PASS_COMPLETION_BONUS = 200.0
+-DEFAULT_REWARD_FAILURE_PROGRESS_PENALTY_WEIGHT = 1.0
+-
+-# Finishing uses a known axial depth, defaulting to the midpoint of its bounds.
++DEFAULT_REWARD_PRODUCTIVITY_WEIGHT = 1.0
++DEFAULT_REWARD_PASS_RATE_WEIGHT = 0.0
++DEFAULT_REWARD_OMEGA_COST_WEIGHT = 0.015
++DEFAULT_REWARD_TERMINATION_PENALTY = 5.0
++DEFAULT_REWARD_TRUNCATION_PENALTY = 0.0
++DEFAULT_REWARD_PASS_COMPLETION_BONUS = 1.0
++DEFAULT_REWARD_FAILURE_PROGRESS_PENALTY_WEIGHT = 0.0
++
++# Keep bare Gym factory depth semantics backward-compatible (fixed midpoint).
++# configs/finishing.yaml opts into episode randomization over its own bounds.
+ DEFAULT_FINISH_AP_MAX_MM = 2.0
+-DEFAULT_FINISH_PRODUCTIVITY_WEIGHT = 40.0
++DEFAULT_FINISH_PRODUCTIVITY_WEIGHT = 0.25
++DEFAULT_FINISH_REWARD_KWARGS = {
++    "productivity_weight": DEFAULT_FINISH_PRODUCTIVITY_WEIGHT,
++    "pass_rate_weight": 0.0,
++    "omega_cost_weight": 0.05,
++    "w_weight": 1.0,
++    "wdot_weight": 0.2,
++}
+ 
+-# The gate uses interval RMS. Roughing credits swept volume and finishing
+-# credits speed-weighted progress at a fixed axial depth.
+-DEFAULT_REWARD_PRODUCTIVITY_GATE_ENABLED = True
++# Optional legacy gate retained for ablation/checkpoint replay, off by default.
++DEFAULT_REWARD_PRODUCTIVITY_GATE_ENABLED = False
+ DEFAULT_REWARD_PRODUCTIVITY_W_GATE = 1.5e-3
+ DEFAULT_REWARD_PRODUCTIVITY_WDOT_GATE = 1.0
+ DEFAULT_REWARD_PRODUCTIVITY_WDOT_GATE_WEIGHT = 0.05
+@@ -98,7 +106,7 @@ DEFAULT_PRODUCTIVE_REWARD_KWARGS = {
+     "w_scale": DEFAULT_REWARD_W_SCALE,
+     "wdot_scale": DEFAULT_REWARD_WDOT_SCALE,
+     "action_weight": 0.0,
+-    "negative_ap_weight": 2.0,
++    "negative_ap_weight": 0.0,
+     "ap_action_weight": 0.0,
+     "alive_bonus": 0.0,
+     "require_physical_info": True,
+@@ -107,6 +115,7 @@ DEFAULT_PRODUCTIVE_REWARD_KWARGS = {
+     "ap_productive_target": 0.5,
+     "include_ae_in_productivity": True,
+     "productivity_weight": DEFAULT_REWARD_PRODUCTIVITY_WEIGHT,
++    "pass_rate_weight": DEFAULT_REWARD_PASS_RATE_WEIGHT,
+     "omega_cost_weight": DEFAULT_REWARD_OMEGA_COST_WEIGHT,
+     "termination_penalty": DEFAULT_REWARD_TERMINATION_PENALTY,
+     "truncation_penalty": DEFAULT_REWARD_TRUNCATION_PENALTY,
+@@ -118,7 +127,8 @@ DEFAULT_PRODUCTIVE_REWARD_KWARGS = {
+     "productivity_wdot_gate_weight": DEFAULT_REWARD_PRODUCTIVITY_WDOT_GATE_WEIGHT,
+     "productivity_gate_power": DEFAULT_REWARD_PRODUCTIVITY_GATE_POWER,
+     "productivity_gate_min": DEFAULT_REWARD_PRODUCTIVITY_GATE_MIN,
+-    "running_reward_scale": 1.0 / 24.0,
++    "running_reward_scale": 1.0,
++    "path_reward": True,
+ }
+ 
+ def gym_make_plate(env_id: str, **env_kwargs: Any) -> gym.Env:
+@@ -256,7 +266,7 @@ def make_plate_env(**kwargs: Any) -> ODEControlEnv:
+     }
+ 
+     reward_keys = {
+-        "pass_rate_weight",
++        "path_reward", "move_weight", "pass_rate_weight",
+         "w_weight",
+         "wdot_weight",
+         "eta_weight",
+@@ -374,12 +384,17 @@ def make_plate_env(**kwargs: Any) -> ODEControlEnv:
+ 
+     # Shared production defaults; explicit caller values remain authoritative.
+     if reward_id in {"dense", "productive"} and not plant.control_ap:
+-        reward_kwargs.setdefault("productivity_weight", DEFAULT_FINISH_PRODUCTIVITY_WEIGHT)
++        for key, value in DEFAULT_FINISH_REWARD_KWARGS.items():
++            reward_kwargs.setdefault(key, value)
+     for key, value in DEFAULT_PRODUCTIVE_REWARD_KWARGS.items():
+-        if key == "running_reward_scale":
++        if key == "running_reward_scale" and not reward_kwargs.get("path_reward", True):
+             value *= step_dt / 1e-3
+         reward_kwargs.setdefault(key, value)
+ 
++    if reward_kwargs["path_reward"] and "w_scale" not in kwargs:
++        reward_kwargs["w_scale"] = plant.w_limit
++    if reward_kwargs["path_reward"] and reward_id in {"dense", "productive"}:
++        reward_kwargs.setdefault("move_weight", 0.05)
+     reward_fn = get_plate_reward(reward_id, **reward_kwargs)
+ 
+     return ODEControlEnv(
+@@ -455,6 +470,5 @@ def register_envs() -> None:
+                 "control_ap": False,
+                 "randomize_ap": False,
+                 "ap_max": DEFAULT_FINISH_AP_MAX_MM,
+-                "productivity_weight": DEFAULT_FINISH_PRODUCTIVITY_WEIGHT,
+             },
+         )
+diff --git a/custom_rl/plants/plate.py b/custom_rl/plants/plate.py
+index a08ea04..dcdcbb8 100644
+--- a/custom_rl/plants/plate.py
++++ b/custom_rl/plants/plate.py
+@@ -355,6 +355,8 @@ class PlatePlant(ODEPlant):
+         # held at a single constant value ap_fixed.
+         self.control_ap = bool(control_ap)
+         self.randomize_ap = bool(randomize_ap)
++        if self.randomize_ap and (self.control_ap or not 0 < self.ap_min < self.ap_max):
++            raise ValueError("Randomized axial depth requires finishing and 0 < ap_min < ap_max.")
+         self.ap_fixed = float(ap_fixed) if ap_fixed is not None else 0.5 * (self.ap_min + self.ap_max)
+         if not self.control_ap and not (
+             0.0 < self.ap_fixed and self.ap_min <= self.ap_fixed <= self.ap_max
+diff --git a/custom_rl/rewards/plate_rewards.py b/custom_rl/rewards/plate_rewards.py
+index cd7e5d0..9eac9ab 100644
+--- a/custom_rl/rewards/plate_rewards.py
++++ b/custom_rl/rewards/plate_rewards.py
+@@ -1,33 +1,5 @@
+-"""Reward functions for the face-milling flexible-plate RL plant.
+-
+-This file is a minimal update of the previous plate reward module.  The reward
+-logic remains intentionally simple:
+-
+-    reward = vibration-gated productivity - vibration cost - action/speed regularization
+-
+-with generalized terminal penalties. The dense productivity term is safety-gated:
+-productive cutting is rewarded only when the physical vibration level is controlled
+-
+-The important consistency change is naming and scaling: the second action is now
+-interpreted as axial depth of cut ``ap`` [mm], not the old peripheral-milling
+-``ac`` variable.  Backward-compatible ``ac_*`` keyword aliases are still
+-accepted so existing experiment configs do not break.
+-
+-Expected normalized actions
+----------------------------
+-Default face-milling plant action:
+-    u = [u_omega, u_ap] in [-1, 1]^2
+-
+-Optional if the plant was created with control_ae=True:
+-    u = [u_omega, u_ap, u_ae] in [-1, 1]^3
+-
+-The reward relies strictly on physical displacement/velocity signals provided
+-in ``info``:
+-    info["w_sensor"], info["wdot_sensor"]
+-
+-By default, missing physical sensor signals are treated as a wiring error.  This
+-prevents silent use of modal coordinates as if they were physical sensor
+-responses.
++"""Path-weighted nominal MRR, physical vibration and speed costs.
++Legacy volume and time accounting remains available for checkpoint replay.
+ """
+ 
+ from __future__ import annotations
+@@ -57,6 +29,7 @@ def _physical_vibration_cost(
+     w_clip: float | None = None,
+     wdot_clip: float | None = None,
+     require_physical_info: bool = True,
++    instantaneous: bool = False,
+ ) -> tuple[float, float, str, float, float]:
+     """
+     Return (displacement_cost, velocity_cost, source, w_rms, wdot_rms).
+@@ -102,7 +75,7 @@ def _physical_vibration_cost(
+     if wdot_clip is not None:
+         wdot_sensor = np.clip(wdot_sensor, -float(wdot_clip), float(wdot_clip))
+ 
+-    if "interval_sensor_mean_square" in info:
++    if not instantaneous and "interval_sensor_mean_square" in info:
+         ms = np.asarray(info["interval_sensor_mean_square"], dtype=float)
+         cost_ms = np.asarray(info["interval_cost_mean_square"], dtype=float)
+         for values in (ms, cost_ms):
+@@ -250,8 +223,7 @@ def _validate_reward_numbers(reward):
+ class DenseProductivePlateReward:
+     """Reward accepted cutting progress and penalize measured vibration.
+ 
+-    Configured PPO credits nominal swept volume plus completed-pass mean
+-    removal rate. At fixed depth the volume fraction equals travel progress.
++    Path mode weights instantaneous utility by the active travel fraction.
+     """
+ 
+     def __init__(
+@@ -301,6 +273,8 @@ class DenseProductivePlateReward:
+         eta_scale: float | None = None,
+         eta_dot_scale: float | None = None,
+         pass_rate_weight: float | None = None,
++        path_reward: bool = False,
++        move_weight: float = 0.0,
+     ):
+         # Old names -> new face-milling names.
+         if ac_min is not None:
+@@ -329,6 +303,10 @@ class DenseProductivePlateReward:
+         self.action_weight = float(action_weight)
+         self.productivity_weight = float(productivity_weight)
+         # Missing on old checkpoints: replay their original finishing reward.
++        self.path_reward = path_reward
++        self.move_weight = float(move_weight)
++        if self.move_weight and not path_reward:
++            raise ValueError("move_weight requires path_reward")
+         self.pass_rate_weight = None if pass_rate_weight is None else float(pass_rate_weight)
+         self.running_reward_scale = float(running_reward_scale)
+         if not np.isfinite(self.running_reward_scale) or self.running_reward_scale < 0.0:
+@@ -374,6 +352,12 @@ class DenseProductivePlateReward:
+         self.last_reward_terms: dict[str, float | str] = {}
+         _validate_reward_numbers(self)
+ 
++        if type(path_reward) is not bool:
++            raise ValueError("path_reward must be boolean")
++        if path_reward and (self.pass_rate_weight not in (0, None) or self.productivity_gate_enabled
++                            or self.alive_bonus or self.running_reward_scale != 1.0
++                            or self.action_weight or self.ap_action_weight or self.negative_ap_weight):
++            raise ValueError("Path reward requires unit scale, no gate, rate bonus, alive or action penalties")
+         if self.omega_max <= self.omega_min:
+             raise ValueError("omega_max must be greater than omega_min.")
+         if self.ap_max <= self.ap_min:
+@@ -480,6 +464,7 @@ class DenseProductivePlateReward:
+             w_clip=self.w_clip,
+             wdot_clip=self.wdot_clip,
+             require_physical_info=self.require_physical_info,
++            instantaneous=self.path_reward,
+         )
+         if not np.isfinite(w_cost) or not np.isfinite(wdot_cost):
+             raise FloatingPointError("Nonfinite vibration cost")
+@@ -494,9 +479,21 @@ class DenseProductivePlateReward:
+         # depth out and credits throughput via the physical speed ratio.
+         step_progress = info.get("pass_step_progress")
+         physical_speed_ratio = omega / self.omega_max
+-        if self.pass_rate_weight is not None and step_progress is None:
++        if (self.path_reward or self.pass_rate_weight is not None) and step_progress is None:
+             raise ValueError("Pass-rate reward requires plant progress diagnostics")
+-        if step_progress is None:
++        if step_progress is not None and not 0.0 <= float(step_progress) <= 1.0 + 1e-8:
++            raise FloatingPointError("Invalid normalized step progress")
++        scale = self.running_reward_scale
++        if self.path_reward:
++            # Progress is already clipped by PlatePlant to the active pass.
++            scale = float(step_progress)
++            omega_score = physical_speed_ratio
++            if not 0 < omega_score <= 1 + 1e-8 or not 0 <= ap <= self.ap_max + 1e-8:
++                raise FloatingPointError("Applied speed or depth outside path reward domain")
++            if has_ae_action or not np.isclose(ae, self.ae_default) or ae <= 0:
++                raise ValueError("Path reward requires fixed positive radial immersion")
++            raw_productivity_score = omega_score * (ap / self.ap_max if self.control_ap else 1.0)
++        elif step_progress is None:
+             # Standalone reward users without pass kinematics use normalized MRR.
+             ae_ratio = ae / self.ae_default if has_ae_action and self.include_ae_in_productivity else 1.0
+             depth_ratio = max(ap, 0.0) / self.ap_max if self.control_ap else 1.0
+@@ -510,6 +507,8 @@ class DenseProductivePlateReward:
+             raw_productivity_score = float(step_progress)
+             if self.pass_rate_weight is None:
+                 raw_productivity_score *= physical_speed_ratio
++        if not np.isfinite(raw_productivity_score) or raw_productivity_score < 0:
++            raise FloatingPointError("Invalid nominal step productivity")
+         productivity_gate = _productivity_vibration_gate(
+             w_rms=w_rms,
+             wdot_rms=wdot_rms,
+@@ -524,7 +523,7 @@ class DenseProductivePlateReward:
+         productivity_term = self.productivity_weight * productivity_score
+         # The path contribution is already integrated over a step. Only
+         # standalone rate-based rewards and running costs need timestep scaling.
+-        productivity_credit = productivity_term * (self.running_reward_scale if step_progress is None else 1.0)
++        productivity_credit = productivity_term * (scale if step_progress is None or self.path_reward else 1.0)
+ 
+         omega_cost = self.omega_cost_weight * (omega_score**2)
+         negative_ap = max(-ap, 0.0)
+@@ -535,18 +534,27 @@ class DenseProductivePlateReward:
+         ap_action_cost = self.ap_action_weight * (ap_u**2)
+         action_cost = float(np.sum(u_clipped**2))
+ 
++        move_cost = 0.0
++        if self.move_weight:
++            previous = info["previous_cut_command"]
++            if previous is not None:
++                dw = (omega - previous[0]) / (self.omega_max - self.omega_min)
++                da = (ap - previous[1]) / (self.ap_max - self.ap_min) if self.control_ap else 0.0
++                move_cost = self.move_weight * (dw**2 + da**2)
++
+         running_reward_unscaled = (
+             self.alive_bonus
+             - w_cost
+             - wdot_cost
+             - omega_cost
++            - move_cost
+             - self.negative_ap_weight * negative_ap_cost
+             - ap_action_cost
+             - self.action_weight * action_cost
+         )
+         # Scale only dense running terms. Terminal completion/failure adjustments
+         # remain in their configured physical reward units and are not scaled.
+-        reward = self.running_reward_scale * running_reward_unscaled + productivity_credit
++        reward = scale * running_reward_unscaled + productivity_credit
+ 
+         _, terminal_terms = _terminal_adjustment(
+             terminated=bool(terminated),
+@@ -559,7 +567,7 @@ class DenseProductivePlateReward:
+         )
+         # Credit mean MRR exactly once, and only on a qualified safe pass.
+         rate_credit = 0.0
+-        if self.pass_rate_weight is not None and terminated and _pass_completed(info):
++        if self.pass_rate_weight and terminated and _pass_completed(info):
+             ratio = float(info["pass_mrr_fraction"])
+             if not np.isfinite(ratio) or not 0 <= ratio <= 1 + 1e-8:
+                 raise FloatingPointError("Invalid normalized completed-pass removal rate")
+@@ -584,12 +592,13 @@ class DenseProductivePlateReward:
+             "productivity_wdot_gate_m_s": float(self.productivity_wdot_gate),
+             "productivity": float(productivity_term),
+             "running_reward_unscaled": float(running_reward_unscaled),
+-            "running_reward_scale": float(self.running_reward_scale),
+-            "running_reward_scaled": float(self.running_reward_scale * running_reward_unscaled + productivity_credit),
++            "running_reward_scale": float(scale),
++            "running_reward_scaled": float(scale * running_reward_unscaled + productivity_credit),
+             "productivity_scaled": float(productivity_credit),
+-            "vibration_w_cost_scaled": float(self.running_reward_scale * w_cost),
+-            "vibration_wdot_cost_scaled": float(self.running_reward_scale * wdot_cost),
+-            "omega_cost_scaled": float(self.running_reward_scale * omega_cost),
++            "vibration_w_cost_scaled": float(scale * w_cost),
++            "vibration_wdot_cost_scaled": float(scale * wdot_cost),
++            "move_cost_scaled": float(scale * move_cost),
++            "omega_cost_scaled": float(scale * omega_cost),
+             "omega_cost": float(omega_cost),
+             "negative_ap_cost": float(self.negative_ap_weight * negative_ap_cost),
+             "ap_action_cost": float(ap_action_cost),
+diff --git a/scripts/eval_policy.py b/scripts/eval_policy.py
+index 1b9d59f..7a40e58 100644
+--- a/scripts/eval_policy.py
++++ b/scripts/eval_policy.py
+@@ -385,14 +385,20 @@ def _file_sha256(path: Path) -> str:
+     return digest.hexdigest()
+ 
+ 
+-def _evaluation_ap(env: gym.Env, args: argparse.Namespace) -> float | None:
+-    """Reuse the training depth unless an explicit sensitivity depth is requested."""
++def _evaluation_ap(env: gym.Env, args: argparse.Namespace, episode: int | None = None) -> float | None:
++    """Fixed override, fixed training depth, or one paired draw per scenario."""
+     if args.env_id != ENV_ID_FINISHING:
+         return None
+     plant = env.unwrapped.plant
+     ap_min = float(getattr(plant, "ap_min"))
+     ap_max = float(getattr(plant, "ap_max"))
+-    ap = float(plant.ap_fixed if args.ap is None else args.ap)
++    if args.ap is None and getattr(plant, "randomize_ap", False):
++        if episode is None:
++            return None  # metadata: no single fixed depth for this run
++        rng = np.random.default_rng([2, episode, args.evaluation_seed])
++        ap = float(rng.uniform(ap_min, ap_max))
++    else:
++        ap = float(plant.ap_fixed if args.ap is None else args.ap)
+     if not (0.0 < ap and ap_min <= ap <= ap_max):
+         raise ValueError(f"Finishing ap={ap:g} mm must be positive and within [{ap_min:g}, {ap_max:g}] mm.")
+     return ap
+@@ -865,7 +871,10 @@ def main() -> int:
+             raise ValueError(f"Seed {seed} config mode {settings['env_id']} differs from selected mode {args.env_id}.")
+ 
+         env_kwargs = dict(settings["training_env_kwargs"])
+-        if "running_reward_scale" in env_kwargs:
++        if training_config is not None and settings["reward"] in {"dense", "productive"}:
++            env_kwargs.setdefault("path_reward", False)
++            env_kwargs.setdefault("pass_rate_weight", None)
++        if "running_reward_scale" in env_kwargs and not env_kwargs.get("path_reward", False):
+             train_dt = float(env_kwargs["dt"]) * int(env_kwargs["n_substeps"])
+             env_kwargs["running_reward_scale"] *= settings["dt"] * settings["n_substeps"] / train_dt
+         env_kwargs.update(plate_env_kwargs(
+@@ -878,7 +887,8 @@ def main() -> int:
+         ))
+         if args.env_id == ENV_ID_FINISHING:
+             env_kwargs["ap_max"] = float(settings["ap_max"])
+-            env_kwargs["randomize_ap"] = False
++            # Legacy saved configurations without this field trained at fixed depth.
++            env_kwargs.setdefault("randomize_ap", False)
+         if args.plant_override:
+             overrides = json.loads(args.plant_override)
+             allowed = {"initial_eta_std", "initial_etad_std", "process_noise_std", "obs_noise_std"}
+@@ -926,7 +936,7 @@ def main() -> int:
+             "controller_sample_time_s": (
+                 settings["dt"] * settings["n_substeps"] * settings["controller_hold_env_steps"]
+             ),
+-            "running_reward_scale": float(settings["training_env_kwargs"].get("running_reward_scale", 1.0)),
++            "running_reward_scale": float(env_kwargs.get("running_reward_scale", 1.0)),
+             "reward_runtime_omega_cost_weight": float(settings["training_env_kwargs"].get("omega_cost_weight", 3.0)),
+             "reward_pass_completion_bonus": float(settings["training_env_kwargs"].get("pass_completion_bonus", 1000.0)),
+             "gamma_controller": settings["gamma_controller"],
+@@ -960,6 +970,8 @@ def main() -> int:
+             ("dynamics_uncertainty_std", training_env.get("dynamics_uncertainty_std"), settings["dynamics_uncertainty_std"]),
+             ("randomize_y0", training_env.get("randomize_y0"), settings["randomize_y0"]),
+             ("controller_hold_env_steps", training_env.get("controller_hold_env_steps"), settings["controller_hold_env_steps"]),
++            ("move_weight", training_kwargs.get("move_weight"), env_kwargs.get("move_weight")),
++            ("path_reward", training_kwargs.get("path_reward", False), env_kwargs.get("path_reward", False)),
+             ("pass_rate_weight", training_kwargs.get("pass_rate_weight"), env_kwargs.get("pass_rate_weight")),
+             ("omega_cost_weight", training_kwargs.get("omega_cost_weight"), env_kwargs.get("omega_cost_weight")),
+             ("pass_completion_bonus", training_kwargs.get("pass_completion_bonus"), env_kwargs.get("pass_completion_bonus")),
+@@ -973,7 +985,10 @@ def main() -> int:
+             ("wdot_scale", training_kwargs.get("wdot_scale"), env_kwargs.get("wdot_scale")),
+             ("productivity_gate_enabled", training_kwargs.get("productivity_gate_enabled"), env_kwargs.get("productivity_gate_enabled")),
+             ("ap_max", training_kwargs.get("ap_max"), env_kwargs.get("ap_max")),
+-            ("ap_fixed", training_kwargs.get("ap_fixed"), args.ap if args.ap is not None else env_kwargs.get("ap_fixed")),
++            ("ap_min", training_kwargs.get("ap_min"), env_kwargs.get("ap_min")),
++            ("randomize_ap", training_kwargs.get("randomize_ap"), env_kwargs.get("randomize_ap")),
++            ("ap_fixed", training_kwargs.get("ap_fixed") if not training_kwargs.get("randomize_ap", False) else None,
++             args.ap if args.ap is not None else env_kwargs.get("ap_fixed")),
+             ("initial_eta_std", training_kwargs.get("initial_eta_std"), env_kwargs.get("initial_eta_std")),
+             ("initial_etad_std", training_kwargs.get("initial_etad_std"), env_kwargs.get("initial_etad_std")),
+             ("process_noise_std", training_kwargs.get("process_noise_std"), env_kwargs.get("process_noise_std")),
+@@ -990,6 +1005,8 @@ def main() -> int:
+             )
+             if not equal:
+                 config_mismatches.append({"parameter": key, "training": trained_value, "evaluation": eval_value})
++        if args.env_id == ENV_ID_FINISHING and training_kwargs.get("randomize_ap", False) and args.ap is not None:
++            config_mismatches.append({"parameter": "ap_distribution", "training": "uniform", "evaluation": "fixed"})
+         metadata["training_evaluation_config_mismatches"] = config_mismatches
+         metadata["training_evaluation_config_match"] = not config_mismatches
+         if config_mismatches:
+@@ -1061,6 +1078,12 @@ def main() -> int:
+         metadata["eval_ap_fixed_mm"] = episode_ap
+         metadata["evaluation_settings"]["ap_fixed_mm"] = episode_ap
+         metadata["eval_ap_max_mm"] = settings["ap_max"]
++        if args.env_id == ENV_ID_FINISHING:
++            metadata["evaluation_settings"]["ap_min_mm"] = float(plant.ap_min)
++            metadata["evaluation_settings"]["randomize_ap"] = bool(plant.randomize_ap and args.ap is None)
++            metadata["evaluation_settings"]["ap_distribution"] = (
++                "uniform" if plant.randomize_ap and args.ap is None else "fixed"
++            )
+ 
+         trajectories: list[dict[str, Any]] = []
+ 
+@@ -1073,7 +1096,8 @@ def main() -> int:
+             reset_options: dict[str, Any] | None = (
+                 {"y0": episode_y_line} if episode_y_line is not None else None
+             )
+-            # Every scenario and replica uses the same finishing depth.
++            # Each physical scenario has one depth, shared by all MC replicas and policies.
++            episode_ap = _evaluation_ap(env, args, episode=ep)
+             if episode_ap is not None:
+                 reset_options = dict(reset_options or {})
+                 reset_options["ap"] = float(episode_ap)
+@@ -1095,7 +1119,7 @@ def main() -> int:
+                 ):
+                     raise RuntimeError("Plant did not apply the requested fixed y0 test scenario.")
+                 if episode_ap is not None and not np.isclose(
+-                    float(reset_info.get("ap_fixed_mm", episode_ap)), episode_ap,
++                    float(reset_info.get("ap_fixed_mm", float("nan"))), episode_ap,
+                     rtol=0.0, atol=1e-9,
+                 ):
+                     raise RuntimeError("Plant did not apply the requested fixed finishing ap.")
+@@ -1157,6 +1181,10 @@ def main() -> int:
+                     action_times.append(float(sim_time))
+ 
+                     obs, reward, terminated, truncated, info = env.step(action_arr)
++                    if episode_ap is not None and not np.isclose(
++                        float(info.get("ap_mm", float("nan"))), episode_ap, rtol=0.0, atol=1e-9
++                    ):
++                        raise RuntimeError("Finishing depth changed within an episode.")
+                     raw = env.raw_obs if settings["history_steps"] > 1 else obs
+                     obs_arr = np.asarray(raw, dtype=np.float64).reshape(-1)
+                     if not np.all(np.isfinite(obs_arr)):
+@@ -1239,7 +1267,7 @@ def main() -> int:
+                     "reset_options": reset_options,
+                     "reset_info": _to_jsonable(dict(reset_info)),
+                     "y_line_m": _safe_float(reset_info.get("y_cutter", episode_y_line)),
+-                    "ap_mm": _safe_float(reset_options.get("ap") if reset_options else None),
++                    "ap_mm": _safe_float(reset_info.get("ap_fixed_mm")),
+                     "x_start_m": _safe_float(reset_info.get("x_start", np.nan)),
+                     "x_end_target_m": _safe_float(reset_info.get("x_end", np.nan)),
+                     "path_direction": reset_info.get("path_direction"),
+@@ -1447,7 +1475,8 @@ def main() -> int:
+             runs = episode["runs"]
+             if (len(runs) != args.n_mc or len({r["seed"] for r in runs}) != args.n_mc
+                     or {r["mc_index"] for r in runs} != set(range(args.n_mc))
+-                    or len({r["y_line_m"] for r in runs}) != 1):
++                    or len({r["y_line_m"] for r in runs}) != 1
++                    or len({r.get("ap_mm") for r in runs}) != 1):
+                 raise ValueError("Invalid replica identities or varying milling line")
+             for run in runs:
+                 summ = run["summary"]
+@@ -1479,7 +1508,8 @@ def main() -> int:
+                     "truncated": run["truncated"],
+                     "termination_reason": run["termination_reason"],
+                 })
+-            row = {"training_seed": seed, "scenario_index": episode["episode"], "n_mc": len(summaries)}
++            row = {"training_seed": seed, "scenario_index": episode["episode"], "n_mc": len(summaries),
++                   "y_line_m": runs[0]["y_line_m"], "ap_fixed_mm": runs[0].get("ap_mm")}
+             for name in ("return", "duration_s", "nominal_removed_volume_mm3",
+                          "mean_nominal_mrr_mm3_s", "qualified_mrr_mm3_s", "rms_w_m", "max_abs_w_m",
+                          "rms_force_N", "peak_force_N", "spindle_speed_total_variation_rpm",
+diff --git a/scripts/experiment.py b/scripts/experiment.py
+index b243ad3..1116400 100644
+--- a/scripts/experiment.py
++++ b/scripts/experiment.py
+@@ -345,7 +345,15 @@ def cmd_train(args: argparse.Namespace) -> int:
+         config_path = config_path.resolve()
+     if not config_path.is_file():
+         raise SystemExit(f"Config not found: {config_path}")
+-    cfg = _flatten_train_cfg(_load_experiment_config(config_path))
++    cfg = _load_experiment_config(config_path)
++    if "env_id" not in cfg and args.env_id is not None:
++        raw = _load_yaml(config_path)
++        parent = raw.pop("extends", None)
++        if parent is None or (config_path.parent / parent).resolve() != (_REPO_ROOT / "configs/base.yaml").resolve():
++            raise ValueError("Mode-neutral training presets must extend configs/base.yaml.")
++        mode = "finishing" if args.env_id == "CustomODEPlateFinish-v0" else "roughing"
++        cfg = _deep_merge(_load_experiment_config(_REPO_ROOT / "configs" / f"{mode}.yaml"), raw)
++    cfg = _flatten_train_cfg(cfg)
+     output_root = _resolve_output_root(args.output_root or cfg.get("output_root"))
+ 
+     before = {p.resolve() for p in list_runs(output_root)}
+diff --git a/scripts/experiment_contract.py b/scripts/experiment_contract.py
+index 5a7df2e..4e0807f 100644
+--- a/scripts/experiment_contract.py
++++ b/scripts/experiment_contract.py
+@@ -25,7 +25,7 @@ NOISE_KEYS = frozenset({
+     "initial_eta_std", "initial_etad_std", "randomize_y0",
+ })
+ REWARD_KEYS = frozenset({
+-    "pass_rate_weight",
++    "path_reward", "move_weight", "pass_rate_weight",
+     "w_weight", "wdot_weight", "w_scale", "wdot_scale", "action_weight",
+     "negative_ap_weight", "ap_action_weight", "alive_bonus", "require_physical_info",
+     "w_clip", "wdot_clip", "ap_productive_target", "include_ae_in_productivity",
+@@ -99,6 +99,11 @@ def resolve_env_options(cfg: dict[str, Any]) -> dict[str, Any]:
+             _finite_positive(result[key], "plant." + key, zero_ok=True)
+     if "ap_max" in result and "ap_min" in result and result["ap_max"] <= result["ap_min"]:
+         raise ValueError("plant.ap_max must exceed plant.ap_min")
++    for key in ("control_ap", "control_ae", "randomize_ap"):
++        if key in result and type(result[key]) is not bool:
++            raise ValueError(f"plant.{key} must be a YAML boolean")
++    if result.get("randomize_ap", False) and result.get("ap_min", 0) <= 0:
++        raise ValueError("Randomized finishing requires strictly positive plant.ap_min")
+     if "control_ae" in result and bool(result["control_ae"]):
+         raise ValueError("Current NMPC V4 cannot control radial immersion; control_ae must be false")
+     result.update(reward)
+diff --git a/scripts/sweep_ppo.py b/scripts/sweep_ppo.py
+index a098101..6f7e96d 100644
+--- a/scripts/sweep_ppo.py
++++ b/scripts/sweep_ppo.py
+@@ -480,8 +480,8 @@ def build_parser() -> argparse.ArgumentParser:
+                         help="Aggregate PPO transitions per training seed; rounded up to a common rollout multiple.")
+     parser.add_argument("--output-root", default="runs/ppo_sweep")
+     parser.add_argument("--sweep-name", default=None)
+-    parser.add_argument("--ap-max", type=float, default=2.0,
+-                        help="Finishing-only maximum axial depth in mm (default: 2.0).")
++    parser.add_argument("--ap-max", type=float, default=None,
++                        help="Finishing-only maximum randomized depth [mm]; defaults to finishing.yaml.")
+     parser.add_argument("--device", choices=("cpu", "cuda", "auto"), default=None)
+     parser.add_argument("--parallel-configs", type=int, default=1,
+                         help="Concurrent configurations; sequential execution is recommended for runtime comparisons.")
+@@ -498,8 +498,11 @@ def main(argv: list[str] | None = None) -> int:
+         len(args.seeds) < 2 or any(seed < 0 for seed in args.seeds) or len(set(args.seeds)) != len(args.seeds)
+     ):
+         raise SystemExit("Use at least two unique, non-negative training seeds.")
+-    if args.mode == "finishing" and (not math.isfinite(args.ap_max) or args.ap_max <= 0):
+-        raise SystemExit("--ap-max must be finite and positive for finishing mode.")
++    if args.mode == "finishing":
++        depths = _load_experiment_config(REPO_ROOT / "configs/finishing.yaml")["plant"]
++        args.ap_max = float(depths["ap_max"] if args.ap_max is None else args.ap_max)
++        if not math.isfinite(args.ap_max) or args.ap_max <= float(depths["ap_min"]):
++            raise SystemExit("--ap-max must exceed plant.ap_min in finishing.yaml.")
+     if args.parallel_configs < 1 or args.parallel_configs > len(args.configs):
+         raise SystemExit("--parallel-configs must be between 1 and the number of selected configurations.")
+ 
+diff --git a/scripts/train_ppo_unified.py b/scripts/train_ppo_unified.py
+index 89ebaea..ac7d727 100644
+--- a/scripts/train_ppo_unified.py
++++ b/scripts/train_ppo_unified.py
+@@ -84,7 +84,7 @@ from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
+ from custom_rl import register_envs
+ from custom_rl.envs.registration import (
+     DEFAULT_FINISH_AP_MAX_MM,
+-    DEFAULT_FINISH_PRODUCTIVITY_WEIGHT,
++    DEFAULT_FINISH_REWARD_KWARGS,
+     DEFAULT_PRODUCTIVE_REWARD_KWARGS,
+     gym_make_plate,
+ )
+@@ -482,6 +482,7 @@ class ReliabilityEvalCallback(BaseCallback):
+                 "duration_s": duration,
+                 "rms_w_m": float(np.sqrt(integrated_ms / duration)),
+                 "mrr_mm3_s": float(final_info["nominal_removed_volume_mm3"]) / duration,
++                "episode_ap_mm": float(final_info["ap_mm"]) if self.finishing else None,
+                 "pass_completed": bool(completed),
+                 "termination_reason": reason,
+                 "safety_termination": bool(safety_failure),
+@@ -503,7 +504,7 @@ class ReliabilityEvalCallback(BaseCallback):
+             "termination_reason", "safety_termination", "truncated", "final_progress",
+             "max_displacement_m", "max_displacement_ratio", "productivity_reward_sum",
+             "nominal_removed_volume_mm3", "vibration_cost_sum", "omega_cost_sum", "checkpoint_completion_rate",
+-            "checkpoint_safety_termination_rate", "duration_s", "rms_w_m", "mrr_mm3_s",
++            "checkpoint_safety_termination_rate", "duration_s", "rms_w_m", "mrr_mm3_s", "episode_ap_mm",
+         ]
+         write_header = not self.episode_csv.exists()
+         with self.episode_csv.open("a", newline="", encoding="utf-8") as stream:
+@@ -541,7 +542,7 @@ def _parse_args() -> argparse.Namespace:
+         help="Finishing only: upper depth bound [mm]; default is the registered bound.",
+     )
+     parser.add_argument("--ap-fixed", type=float, default=None,
+-                        help="Finishing only: constant axial depth [mm]; default is the midpoint of the bounds.")
++                        help="Finishing only: disable depth randomization and use this fixed depth [mm].")
+ 
+     parser.add_argument("--output-root", default="runs/ppo")
+     parser.add_argument(
+@@ -636,6 +637,8 @@ def _parse_args() -> argparse.Namespace:
+         if not isinstance(supplied, dict):
+             raise ValueError("--env-kwargs-json must decode to an object")
+         resolved.env_kwargs_json = json.dumps({**base, **supplied}, allow_nan=False)
++        if resolved.env_id == ENV_ID_FINISHING and requested.ap_max is None and "ap_max" in supplied:
++            resolved.ap_max = supplied["ap_max"]
+     return resolved
+ 
+ 
+@@ -763,7 +766,7 @@ def _build_env_kwargs(args: argparse.Namespace) -> dict[str, Any]:
+             raise ValueError(f"Unknown environment JSON keys: {sorted(set(extra) - allowed)}")
+         if args.env_id == ENV_ID_ROUGHING and "ap_fixed" in extra:
+             raise ValueError("ap_fixed is finishing only")
+-        for key in ("control_ap", "control_ae", "randomize_ap", "require_physical_info",
++        for key in ("path_reward", "control_ap", "control_ae", "randomize_ap", "require_physical_info",
+                     "use_process_damping", "include_ae_in_productivity", "productivity_gate_enabled"):
+             if key in extra and type(extra[key]) is not bool:
+                 raise ValueError(f"{key} must be a boolean")
+@@ -788,21 +791,34 @@ def _build_env_kwargs(args: argparse.Namespace) -> dict[str, Any]:
+         if float(kwargs.get("ap_action_weight", 0)) != 0:
+             raise ValueError("Finishing has no depth action")
+         kwargs["ap_max"] = float(args.ap_max)
+-        if kwargs.get("control_ap", False) or kwargs.get("randomize_ap", False) or kwargs.get("control_ae", False):
+-            raise ValueError("Finishing requires speed-only control at a constant axial depth.")
++        if kwargs.get("control_ap", False) or kwargs.get("control_ae", False):
++            raise ValueError("Finishing requires speed-only control.")
+         ap_min = float(kwargs.get("ap_min", 0.0))
+-        ap_fixed = args.ap_fixed if args.ap_fixed is not None else kwargs.get("ap_fixed")
+-        kwargs["ap_fixed"] = float(ap_fixed) if ap_fixed is not None else (ap_min + args.ap_max) / 2.0
+-        if not ap_min <= kwargs["ap_fixed"] <= args.ap_max or kwargs["ap_fixed"] <= 0.0:
+-            raise ValueError("Finishing axial depth must be positive and within the configured bounds.")
+-        # Keep the finishing production weight unless explicitly configured.
+-        if "productivity_weight" not in extra:
+-            kwargs["productivity_weight"] = DEFAULT_FINISH_PRODUCTIVITY_WEIGHT
++        if not 0 <= ap_min < args.ap_max:
++            raise ValueError("Invalid finishing axial depth range.")
++        if args.ap_fixed is not None:
++            kwargs["randomize_ap"] = False
++        elif kwargs.get("randomize_ap", False) and kwargs.get("ap_fixed") is not None:
++            raise ValueError("Use randomize_ap or ap_fixed, not both.")
++        kwargs["control_ap"] = False
++        kwargs["randomize_ap"] = bool(kwargs.get("randomize_ap", False))
++        if kwargs["randomize_ap"]:
++            if ap_min <= 0:
++                raise ValueError("Randomized finishing requires strictly positive ap_min.")
++            kwargs.pop("ap_fixed", None)  # no global fixed value in the saved config
++        else:
++            ap_fixed = args.ap_fixed if args.ap_fixed is not None else kwargs.get("ap_fixed")
++            kwargs["ap_fixed"] = float(ap_fixed) if ap_fixed is not None else (ap_min + args.ap_max) / 2.0
++            if not ap_min <= kwargs["ap_fixed"] <= args.ap_max or kwargs["ap_fixed"] <= 0.0:
++                raise ValueError("Finishing axial depth must be positive and within the configured bounds.")
++        for key, value in DEFAULT_FINISH_REWARD_KWARGS.items():
++            if key not in extra:
++                kwargs[key] = value
+     elif not kwargs.get("control_ap", True) or kwargs.get("randomize_ap", False) or kwargs.get("control_ae", False):
+         raise ValueError("Roughing requires speed and axial-depth control at fixed radial immersion.")
+     # Scale running per-step reward so terminal/running trade-off is invariant
+     # to changing the physical integration/observation environment timestep.
+-    if "running_reward_scale" in kwargs:
++    if "running_reward_scale" in kwargs and not kwargs.get("path_reward", False):
+         kwargs["running_reward_scale"] = (float(kwargs["running_reward_scale"])
+                                           * (args.dt * args.n_substeps / 1.0e-3))
+     return kwargs
+@@ -914,7 +930,9 @@ def _plant_snapshot(plant: Any, env: gym.Env) -> dict[str, Any]:
+         if hasattr(plant, key):
+             values[key] = _jsonable(getattr(plant, key))
+     if not plant.control_ap:
+-        values["ap_fixed"] = plant.ap_fixed
++        values["randomize_ap"] = bool(plant.randomize_ap)
++        if not plant.randomize_ap:
++            values["ap_fixed"] = plant.ap_fixed
+     values["observation_space"] = _space_snapshot(env.observation_space)
+     values["action_space"] = _space_snapshot(env.action_space)
+     values["max_episode_steps_env"] = int(getattr(env.unwrapped, "max_episode_steps", 0))
+@@ -1066,7 +1084,10 @@ def _print_evaluation_commands(
+     print("  python scripts/experiment.py plot --run latest")
+     print(f'  tensorboard --logdir "{run_dir / "logs"}"')
+     if args.env_id == ENV_ID_FINISHING:
+-        print(f'Finishing evaluation uses the training depth of {plant_snapshot["ap_fixed"]:g} mm unless --ap is set.')
++        if plant_snapshot["randomize_ap"]:
++            print("Finishing evaluation samples the training depth distribution unless --ap is set.")
++        else:
++            print(f'Finishing evaluation uses the training depth of {plant_snapshot["ap_fixed"]:g} mm unless --ap is set.')
+ 
+ 
+ def _train_one_seed(
+@@ -1410,14 +1431,17 @@ def main() -> int:
+     )
+     print(f"Safe initial action bias: {safe_bias}")
+     if args.env_id == ENV_ID_FINISHING:
+-        print(f"Fixed axial depth: {plant_snapshot['ap_fixed']:g} mm")
++        if plant_snapshot["randomize_ap"]:
++            print(f"Episode-constant axial depth: U({plant_snapshot['ap_min']:g}, {plant_snapshot['ap_max']:g}) mm")
++        else:
++            print(f"Fixed axial depth: {plant_snapshot['ap_fixed']:g} mm")
+     else:
+         print(f"Axial-depth action range: {plant_snapshot['ap_min']:g}-{plant_snapshot['ap_max']:g} mm")
+     print(f"PPO gamma={args.gamma:.8f}; GAE lambda={args.gae_lambda:.8f}; log_std_init={args.log_std_init}")
+     print("Observation/reward normalization: OFF (raw observations; no VecNormalize)")
+     if "running_reward_scale" in env_kwargs:
+         print(
+-            f"Reward: running terms x {env_kwargs['running_reward_scale']:.6g}; "
++            f"Reward: path weighting={env_kwargs.get('path_reward', False)}, multiplier= {env_kwargs['running_reward_scale']:.6g}; "
+             f"omega cost={env_kwargs['omega_cost_weight']}; "
+             f"completion bonus={env_kwargs['pass_completion_bonus']} (terminal terms unscaled)"
+         )
+diff --git a/tests/test_env_checker.py b/tests/test_env_checker.py
+index 8a19f5f..ea60c5f 100644
+--- a/tests/test_env_checker.py
++++ b/tests/test_env_checker.py
+@@ -73,8 +73,9 @@ def test_deterministic_reset(registered) -> None:
+ ])
+ def test_roughing_pass_qualification(registered, depth, limit, reason):
+     env = gym_make_plate(ENV_ID, **ENV_KWARGS, reward_id="productive", x_pass_end_tol=0.99999,
+-                         w_limit=limit, ap_productive_target=0.5, running_reward_scale=0.1,
+-                         initial_eta_std=1e-7, pass_completion_bonus=130, termination_penalty=330)
++                         w_limit=limit, ap_productive_target=0.5, running_reward_scale=1.0,
++                         initial_eta_std=1e-7, pass_completion_bonus=130, termination_penalty=330,
++                         pass_rate_weight=0.0)
+     try:
+         obs, _ = env.reset(seed=42)
+         assert obs[-1] == 0.0
+@@ -140,7 +141,7 @@ def test_episode_cap_reaches_reward(registered):
+ 
+ 
+ def test_interval_reward_clipping_keeps_physical_gate(registered):
+-    env = gym_make_plate(ENV_ID, **ENV_KWARGS, w_clip=1e-5, wdot_clip=1e-3)
++    env = gym_make_plate(ENV_ID, **ENV_KWARGS, path_reward=False, w_clip=1e-5, wdot_clip=1e-3)
+     try:
+         env.reset(seed=42)
+         _, _, _, _, info = env.step(np.array([0.0, -0.5]))
+@@ -151,7 +152,7 @@ def test_interval_reward_clipping_keeps_physical_gate(registered):
+         assert np.all(cost <= raw + 1e-20)
+         assert cost[0] <= 1e-10 * (1 + 1e-12)
+         assert terms['w_rms_m'] == pytest.approx(np.sqrt(raw[0]))
+-        assert terms['vibration_w_cost'] == pytest.approx(0.4 * cost[0] / (1.5e-3)**2)
++        assert terms['vibration_w_cost'] == pytest.approx(0.5 * cost[0] / (3e-3)**2)
+     finally:
+         env.close()
+ 
+@@ -226,8 +227,8 @@ def test_sensor_noise_does_not_change_open_loop_truth(registered):
+ 
+ 
+ @pytest.mark.parametrize("env_id,action,production", [
+-    (ENV_ID, [1., -5/6], 500/12),
+-    ("CustomODEPlateFinish-v0", [1.], 40.),
++    (ENV_ID, [1., -5/6], 1/12),
++    ("CustomODEPlateFinish-v0", [1.], 0.25),
+ ])
+ def test_ideal_pass_speed_ablation(registered, env_id, action, production):
+     for weight in (0., .005, 2.):
+@@ -237,9 +238,9 @@ def test_ideal_pass_speed_ablation(registered, env_id, action, production):
+             _, _, _, _, info = env.step(np.array(action))
+             fn = env.unwrapped.reward_fn
+             x = info["x_modal"]
+-            info.update(interval_sensor_mean_square=np.zeros(2), interval_cost_mean_square=np.zeros(2))
++            info.update(w_sensor=np.zeros(4), wdot_sensor=np.zeros(4))
+             reward = fn(0., x, np.array(action), x, False, False, info)
+-            assert reward * 16875 == pytest.approx(production - weight * 16875/24)
++            assert reward * 16875 == pytest.approx(production - weight)
+             info["w_sensor"][0] = np.nan
+             with pytest.raises(FloatingPointError):
+                 fn(0., x, np.array(action), x, False, False, info)
+diff --git a/tests/test_pipeline_contracts.py b/tests/test_pipeline_contracts.py
+index 31a9c36..09dfe89 100644
+--- a/tests/test_pipeline_contracts.py
++++ b/tests/test_pipeline_contracts.py
+@@ -178,6 +178,21 @@ class PipelineContracts(unittest.TestCase):
+         self.assertAlmostEqual(means[0],2.)
+         self.assertTrue(np.isnan(sd[1]))
+ 
++    def test_randomized_finishing_depth_is_paired_by_scenario(self):
++        env = types.SimpleNamespace(unwrapped=types.SimpleNamespace(plant=types.SimpleNamespace(
++            ap_min=1., ap_max=3., ap_fixed=2., randomize_ap=True)))
++        args = types.SimpleNamespace(env_id="CustomODEPlateFinish-v0", ap=None, evaluation_seed=101)
++        self.assertIsNone(self.ev._evaluation_ap(env, args))
++        depths = [self.ev._evaluation_ap(env, args, episode=i) for i in range(10)]
++        self.assertTrue(all(1 <= d <= 3 for d in depths))
++        self.assertGreater(len(set(depths)), 1)
++        self.assertEqual(depths[:3], [self.ev._evaluation_ap(env, args, episode=i) for i in range(3)])
++        args.ap = 1.5
++        self.assertEqual(self.ev._evaluation_ap(env, args, 4), 1.5)
++        args.ap = None
++        env.unwrapped.plant.randomize_ap = False
++        self.assertEqual(self.ev._evaluation_ap(env, args, 4), 2.)
++
+     def test_mc_physical_scenario_refusal(self):
+         good=[{'y_line_m':.1,'ap_mm':2.},{'y_line_m':.1,'ap_mm':2.}]
+         okay,_=self.pl._same_mc_scenario(good,{},'CustomODEPlateFinish-v0')
+@@ -246,6 +261,61 @@ class PipelineContracts(unittest.TestCase):
+                     self.assertAlmostEqual(a['summary'][key],b['summary'][key])
+                 self.assertLess(b['recorded_length'],a['recorded_length'])
+ 
++    def test_finishing_held_out_replay_and_csv_depth(self):
++        class FinishingModel(FakeModel):
++            action_space = FakeSpace([-1.], [1.])
++            def predict(self, obs, deterministic=True):
++                return np.array([0.]), None
++
++        class FinishingEnv(FakeEnv):
++            action_space = FinishingModel.action_space
++            def __init__(self, **kw):
++                super().__init__(**kw)
++                self.plant.ap_min, self.plant.ap_max = kw["ap_min"], kw["ap_max"]
++                self.plant.randomize_ap = kw["randomize_ap"]
++                self.plant.ap_fixed = 2.
++            def reset(self, seed=None, options=None):
++                obs, info = super().reset(seed=seed, options=options)
++                self.depth = options["ap"]
++                info["ap_fixed_mm"] = self.depth
++                return obs, info
++            def step(self, action):
++                obs, reward, end, cap, info = super().step(action)
++                info["ap_mm"] = self.depth
++                return obs, reward, end, cap, info
++
++        with tempfile.TemporaryDirectory() as temp:
++            root = pathlib.Path(temp)
++            models = root / "models"; models.mkdir()
++            for seed in (0, 1):
++                (models / f"final_{seed}.zip").write_bytes(b"mock")
++                log = root / "logs" / f"seed_{seed}"; log.mkdir(parents=True)
++                config = {"environment": {"env_id": "CustomODEPlateFinish-v0", "reward_id": "dense",
++                    "dt_s": .0001, "n_substeps": 10, "max_episode_steps": 6,
++                    "randomize_y0": True, "dynamics_uncertainty_std": 0.,
++                    "kwargs": {"ap_min": 1., "ap_max": 3., "randomize_ap": True,
++                               "max_episode_steps": 6, "pass_rate_weight": .2}}}
++                (log / "training_config.json").write_text(json.dumps(config))
++            out = root / "evaluation"
++            argv = ["eval_policy.py", "--model-dir", str(models), "--out-dir", str(out),
++                    "--seeds", "0", "1", "--n-episodes", "3", "--n-mc", "2"]
++            with patch.object(sys, "argv", argv), patch.object(self.ev, "_load_ppo_model",
++                    return_value=FinishingModel()), patch.object(self.ev, "make_registered_plate_env",
++                    side_effect=lambda _env_id, **kwargs: FinishingEnv(**kwargs)):
++                self.assertEqual(self.ev.main(), 0)
++            batches = [json.loads((out / f"trajectories_seed{i}.json").read_text()) for i in (0, 1)]
++            depths = [[ep["ap_mm"] for ep in batch] for batch in batches]
++            self.assertEqual(depths[0], depths[1])
++            self.assertGreater(len(set(depths[0])), 1)
++            for batch in batches:
++                for ep in batch:
++                    self.assertTrue(all(r["ap_mm"] == ep["ap_mm"] for r in ep["runs"]))
++            import csv
++            with (out / "physical_outcomes_scenarios.csv").open() as stream:
++                rows = list(csv.DictReader(stream))
++            self.assertEqual(len(rows), 6)
++            self.assertEqual([float(r["ap_fixed_mm"]) for r in rows[:3]], depths[0])
++
+     def test_full_step_metrics_and_output_tables(self):
+         with tempfile.TemporaryDirectory() as temp:
+             run=pathlib.Path(temp);model_dir=run/'models';model_dir.mkdir()
+diff --git a/tests/test_ppo_controller_cadence.py b/tests/test_ppo_controller_cadence.py
+index b4d23d6..96f7071 100644
+--- a/tests/test_ppo_controller_cadence.py
++++ b/tests/test_ppo_controller_cadence.py
+@@ -65,7 +65,7 @@ def _install_import_stubs():
+     custom_envs.__path__ = []
+     registration = types.ModuleType("custom_rl.envs.registration")
+     registration.DEFAULT_FINISH_AP_MAX_MM = 2.0
+-    registration.DEFAULT_FINISH_PRODUCTIVITY_WEIGHT = 40.0
++    registration.DEFAULT_FINISH_REWARD_KWARGS = {"productivity_weight": 0.25, "omega_cost_weight": 0.05, "w_weight": 1., "wdot_weight": 0.2}
+     registration.DEFAULT_PRODUCTIVE_REWARD_KWARGS = {"productivity_weight": 500.0, "running_reward_scale": 1.0 / 24.0}
+     registration.gym_make_plate = lambda *args, **kwargs: gym.make(*args, **kwargs)
+ 
+@@ -156,6 +156,34 @@ class ControllerCadenceContracts(unittest.TestCase):
+     def tearDownClass(cls):
+         cls._patcher.stop()
+ 
++    def test_finishing_randomized_config_and_fixed_cli_override(self):
++        for extra, randomized, fixed in (([], True, None), (["--ap-fixed", "1.5"], False, 1.5)):
++            with patch.object(sys, "argv", ["trainer", "--env-id", "CustomODEPlateFinish-v0", *extra]):
++                args = self.trainer._parse_args()
++            self.trainer._resolve_mode_defaults(args)
++            kw = self.trainer._build_env_kwargs(args)
++            self.assertEqual((kw["ap_min"], kw["ap_max"]), (1., 3.))
++            self.assertEqual(kw["randomize_ap"], randomized)
++            self.assertEqual(kw.get("ap_fixed"), fixed)
++            self.assertEqual(kw["pass_rate_weight"], 0.)
++            self.assertEqual(kw["w_weight"], 1.)
++            self.assertFalse(kw["productivity_gate_enabled"])
++
++    def test_mode_neutral_sweep_uses_finishing_config(self):
++        import json
++        import experiment
++        args = SimpleNamespace(config=str(ROOT / "configs/ppo_sweep/balanced.yaml"),
++                               env_id="CustomODEPlateFinish-v0", ap_max=3.0,
++                               output_root=str(ROOT / "nonexistent-test-output"), preflight_only=True)
++        with patch.object(experiment, "_run_subprocess") as launch:
++            self.assertEqual(experiment.cmd_train(args), 0)
++        argv = launch.call_args.args[0]
++        kw = json.loads(argv[argv.index("--env-kwargs-json") + 1])
++        self.assertTrue(kw["randomize_ap"])
++        self.assertEqual((kw["ap_min"], kw["ap_max"]), (1., 3.))
++        self.assertEqual(kw["pass_rate_weight"], 0.)
++        self.assertEqual(kw["w_weight"], 1.)
++
+     def test_five_ms_action_repeat_keeps_one_ms_physics_steps(self):
+         env = _ToyEnv()
+         wrapper = self.trainer.ControllerSampleTimeWrapper(
+diff --git a/tests/test_ppo_economics_history.py b/tests/test_ppo_economics_history.py
+index 42cf128..876f83e 100644
+--- a/tests/test_ppo_economics_history.py
++++ b/tests/test_ppo_economics_history.py
+@@ -56,7 +56,7 @@ def test_reward_units_and_qualified_rate(monkeypatch, mode):
+               w_weight=0., wdot_weight=0., productivity_gate_enabled=False)
+     env = gym_make_plate(mode, **kw)
+     try:
+-        env.reset(seed=2)
++        env.reset(seed=2, options={"ap": 1.0} if mode == FINISH else None)
+         u = [1., 0.] if mode == ROUGH else [1.]
+         _, reward, done, cap, info = env.step(u)
+         assert done and not cap and info["pass_completed"]
+@@ -67,7 +67,7 @@ def test_reward_units_and_qualified_rate(monkeypatch, mode):
+         assert info["nominal_removed_volume_mm3"] == pytest.approx(volume)
+         bonus = kw["pass_rate_weight"] * volume / (.001*qmax)
+         assert info["reward_terms"]["pass_rate_credit"] == pytest.approx(bonus)
+-        expected = 1 + bonus + fraction*kw["productivity_weight"] - .017/4800
++        expected = 1 + bonus + fraction*kw["productivity_weight"] - kw["omega_cost_weight"]
+         assert reward == pytest.approx(expected)
+         if mode == ROUGH:
+             env.reset(seed=2)
+diff --git a/tests/test_ppo_reward_refinement.py b/tests/test_ppo_reward_refinement.py
+new file mode 100644
+index 0000000..1901f6c
+--- /dev/null
++++ b/tests/test_ppo_reward_refinement.py
+@@ -0,0 +1,159 @@
++"""Reward accounting and episode-constant finishing depth (no PPO training)."""
++from pathlib import Path
++import sys
++import unittest
++
++import numpy as np
++
++from custom_rl.envs.registration import gym_make_plate
++from custom_rl.rewards.plate_rewards import DenseProductivePlateReward
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT / "scripts"))
++from experiment import _load_experiment_config
++from experiment_contract import resolve_env_options
++
++
++class RewardRefinement(unittest.TestCase):
++    def make(self, mode, **kwargs):
++        config = _load_experiment_config(ROOT / "configs" / f"{mode}.yaml")
++        options = resolve_env_options(config)
++        options.update(kwargs)
++        return gym_make_plate(config["env_id"], **options)
++
++    def test_config_and_factory_reward_defaults_agree(self):
++        for mode, env_id in (("roughing", "CustomODEPlate-v0"),
++                             ("finishing", "CustomODEPlateFinish-v0")):
++            config = _load_experiment_config(ROOT / "configs" / f"{mode}.yaml")
++            env = gym_make_plate(env_id)
++            try:
++                for key, value in config["reward"].items():
++                    self.assertEqual(value, getattr(env.unwrapped.reward_fn, key), key)
++            finally:
++                env.close()
++
++    def test_sampled_depth_held_and_independent_of_initial_state(self):
++        env = self.make("finishing", max_episode_steps=4, initial_eta_std=1e-7)
++        try:
++            self.assertEqual(env.action_space.shape, (1,))
++            self.assertEqual(env.observation_space.shape,
++                             (2 * env.unwrapped.plant.n_sensors + 2,))
++            depths = [env.reset(seed=i)[1]["ap_fixed_mm"] for i in range(12)]
++            self.assertTrue(all(1 <= d <= 3 for d in depths))
++            self.assertGreater(len(set(depths)), 1)
++            _, sampled = env.reset(seed=7)
++            _, pinned = env.reset(seed=7, options={"ap": 1.0})
++            np.testing.assert_array_equal(sampled["x_modal"], pinned["x_modal"])
++            obs, reset = env.reset(seed=7)
++            self.assertEqual(reset["ap_fixed_mm"], sampled["ap_fixed_mm"])
++            for _ in range(3):
++                _, _, end, cap, info = env.step(np.array([-0.8]))
++                self.assertEqual(info["ap_mm"], reset["ap_fixed_mm"])
++                self.assertFalse(end or cap)
++        finally:
++            env.close()
++
++    def test_applied_moves_and_reset(self):
++        for mode, a, b, cost in (("roughing", [-1., -1.], [1., 1.], .1),
++                                 ("finishing", [-1.], [1.], .05)):
++            env = self.make(mode)
++            try:
++                for seed in (2, 3):
++                    env.reset(seed=seed)
++                    for action, expected in ((a, 0.), (b, cost), (b, 0.)):
++                        info = env.step(np.array(action))[-1]
++                        terms = info["reward_terms"]
++                        self.assertEqual(terms["vibration_signal_source"], "physical_info")
++                        self.assertAlmostEqual(terms["move_cost_scaled"]/info["pass_step_progress"], expected)
++            finally:
++                env.close()
++
++    def test_path_utility_and_length(self):
++        for mode, depth, gain, cost in (("roughing", .5, 1., .015), ("finishing", 1., .25, .05)):
++            for end in (.99994, .99990):
++                env = self.make(mode, x_pass_end_tol=end, w_weight=0., wdot_weight=0.)
++                try:
++                    env.reset(seed=9)
++                    total = progress = 0.
++                    for _ in range(12):
++                        _, r, done, cap, info = env.step([0., 0.] if mode == "roughing" else [0.])
++                        total += r
++                        progress += info["pass_step_progress"]
++                        self.assertEqual(info["reward_terms"]["pass_rate_credit"], 0.)
++                        if done or cap:
++                            break
++                    self.assertTrue(info["pass_completed"])
++                    self.assertAlmostEqual(progress, 1.)
++                    self.assertAlmostEqual(total, 1 + gain * depth * .55 - cost * .55**2)
++                finally:
++                    env.close()
++
++    def test_time_partition_and_terminal_accounting(self):
++        # Identical prescribed mean-square vibration and pass progress under
++        # two subdivisions. This proves accounting invariance, not DDE convergence.
++        x = np.zeros(2)
++        u = np.zeros(2)
++        totals = []
++        for n in (1, 4):
++            reward = DenseProductivePlateReward(
++                w_scale=.0015, wdot_scale=1., w_weight=.15, wdot_weight=.02,
++                productivity_weight=3., pass_rate_weight=2.5,
++                omega_cost_weight=.005, alive_bonus=-.012,
++                running_reward_scale=.001 / (4.8*n),
++                productivity_gate_enabled=False, negative_ap_weight=0.,
++                termination_penalty=5., truncation_penalty=0.,
++                failure_progress_penalty_weight=0., pass_completion_bonus=1.,
++                ap_max=12.)
++            info = dict(
++                omega_rad_s=reward.omega_max, ap_mm=6., ae_mm=28.,
++                w_sensor=np.array([.00075]), wdot_sensor=np.array([.5]),
++                interval_sensor_mean_square=[.00075**2, .5**2],
++                interval_cost_mean_square=[.00075**2, .5**2],
++                pass_step_progress=.01/n, pass_step_volume_fraction=.005/n)
++            running = reward(0., x, u, x, False, False, info)
++            self.assertAlmostEqual(reward.last_reward_terms["productivity_scaled"], 3*.005/n)
++            self.assertEqual(reward.last_reward_terms["productivity_gate"], 1.)
++            timeout = reward(0., x, u, x, False, True,
++                             dict(info, termination_reason="time_limit_truncated"))
++            self.assertEqual(timeout, running)
++            fail = reward(0., x, u, x, True, False,
++                          dict(info, termination_reason="excessive_sensor_displacement"))
++            self.assertAlmostEqual(fail - running, -5.)
++            completed = reward(0., x, u, x, True, False,
++                               dict(info, pass_completed=True, pass_mrr_fraction=.5))
++            self.assertAlmostEqual(completed - running, 1 + 2.5*.5)
++            totals.append(running*n)
++        expected = 3*.005 - .001/4.8*(.012+.15*.25+.02*.25+.005)
++        np.testing.assert_allclose(totals, expected)
++
++    def test_finishing_nominal_rate_normalizes_realized_depth(self):
++        env = self.make("finishing", x_pass_end_tol=.99999, initial_eta_std=0.,
++                        w_weight=0., wdot_weight=0.)
++        try:
++            results = []
++            for depth in (1., 3.):
++                env.reset(seed=2, options={"ap": depth})
++                _, r, end, cap, info = env.step(np.array([1.]))
++                self.assertTrue(end and not cap and info["pass_completed"])
++                self.assertAlmostEqual(info["nominal_removed_volume_mm3"], .01*28*depth)
++                results.append(r)
++            self.assertAlmostEqual(*results)
++        finally:
++            env.close()
++
++    def test_no_cut_does_not_qualify(self):
++        env = self.make("roughing", x_pass_end_tol=.99999, initial_eta_std=0.)
++        try:
++            env.reset(seed=2)
++            _, r, end, cap, info = env.step(np.array([1., -1.]))
++            self.assertTrue(end and not cap)
++            self.assertEqual(info["termination_reason"], "unproductive_pass")
++            self.assertEqual(info["reward_terms"]["productivity_scaled"], 0.)
++            self.assertEqual(info["reward_terms"]["terminal_adjustment"], -5.)
++            self.assertLess(r, 0.)
++        finally:
++            env.close()
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/verification/test_integrated_plate.py b/verification/test_integrated_plate.py
+index 8dcb702..30dd0b4 100644
+--- a/verification/test_integrated_plate.py
++++ b/verification/test_integrated_plate.py
+@@ -124,7 +124,10 @@ class Integrated(unittest.TestCase):
+         np.testing.assert_array_equal(force(1, 0)[0], 0)
+         x = z.copy()
+         x[::2] = -phi * 0.001 / (phi @ phi)
+-        self.assertLess(force(1, x=x)[2].chip_raw_mm[0], 0)
++        lost = force(1, x=x)[2]
++        self.assertTrue(lost.engagement[0])  # geometry remains engaged
++        self.assertLess(lost.chip_raw_mm[0], 0)
++        self.assertEqual(lost.chip_eff_mm[0], 0)
+         np.testing.assert_array_equal(force(1, x=x)[0], 0)
+         f.theta0 = np.pi / 2 - 0.4 - 0.01
+         np.testing.assert_array_equal(force(1)[0], 0)

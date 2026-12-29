@@ -25,7 +25,7 @@ NOISE_KEYS = frozenset({
     "initial_eta_std", "initial_etad_std", "randomize_y0",
 })
 REWARD_KEYS = frozenset({
-    "pass_rate_weight",
+    "path_reward", "move_weight", "pass_rate_weight",
     "w_weight", "wdot_weight", "w_scale", "wdot_scale", "action_weight",
     "negative_ap_weight", "ap_action_weight", "alive_bonus", "require_physical_info",
     "w_clip", "wdot_clip", "ap_productive_target", "include_ae_in_productivity",
@@ -99,6 +99,11 @@ def resolve_env_options(cfg: dict[str, Any]) -> dict[str, Any]:
             _finite_positive(result[key], "plant." + key, zero_ok=True)
     if "ap_max" in result and "ap_min" in result and result["ap_max"] <= result["ap_min"]:
         raise ValueError("plant.ap_max must exceed plant.ap_min")
+    for key in ("control_ap", "control_ae", "randomize_ap"):
+        if key in result and type(result[key]) is not bool:
+            raise ValueError(f"plant.{key} must be a YAML boolean")
+    if result.get("randomize_ap", False) and result.get("ap_min", 0) <= 0:
+        raise ValueError("Randomized finishing requires strictly positive plant.ap_min")
     if "control_ae" in result and bool(result["control_ae"]):
         raise ValueError("Current NMPC V4 cannot control radial immersion; control_ae must be false")
     result.update(reward)

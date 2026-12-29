@@ -1,33 +1,5 @@
-"""Reward functions for the face-milling flexible-plate RL plant.
-
-This file is a minimal update of the previous plate reward module.  The reward
-logic remains intentionally simple:
-
-    reward = vibration-gated productivity - vibration cost - action/speed regularization
-
-with generalized terminal penalties. The dense productivity term is safety-gated:
-productive cutting is rewarded only when the physical vibration level is controlled
-
-The important consistency change is naming and scaling: the second action is now
-interpreted as axial depth of cut ``ap`` [mm], not the old peripheral-milling
-``ac`` variable.  Backward-compatible ``ac_*`` keyword aliases are still
-accepted so existing experiment configs do not break.
-
-Expected normalized actions
----------------------------
-Default face-milling plant action:
-    u = [u_omega, u_ap] in [-1, 1]^2
-
-Optional if the plant was created with control_ae=True:
-    u = [u_omega, u_ap, u_ae] in [-1, 1]^3
-
-The reward relies strictly on physical displacement/velocity signals provided
-in ``info``:
-    info["w_sensor"], info["wdot_sensor"]
-
-By default, missing physical sensor signals are treated as a wiring error.  This
-prevents silent use of modal coordinates as if they were physical sensor
-responses.
+"""Path-weighted nominal MRR, physical vibration and speed costs.
+Legacy volume and time accounting remains available for checkpoint replay.
 """
 
 from __future__ import annotations
@@ -57,6 +29,7 @@ def _physical_vibration_cost(
     w_clip: float | None = None,
     wdot_clip: float | None = None,
     require_physical_info: bool = True,
+    instantaneous: bool = False,
 ) -> tuple[float, float, str, float, float]:
     """
     Return (displacement_cost, velocity_cost, source, w_rms, wdot_rms).
@@ -102,7 +75,7 @@ def _physical_vibration_cost(
     if wdot_clip is not None:
         wdot_sensor = np.clip(wdot_sensor, -float(wdot_clip), float(wdot_clip))
 
-    if "interval_sensor_mean_square" in info:
+    if not instantaneous and "interval_sensor_mean_square" in info:
         ms = np.asarray(info["interval_sensor_mean_square"], dtype=float)
         cost_ms = np.asarray(info["interval_cost_mean_square"], dtype=float)
         for values in (ms, cost_ms):
@@ -250,8 +223,7 @@ def _validate_reward_numbers(reward):
 class DenseProductivePlateReward:
     """Reward accepted cutting progress and penalize measured vibration.
 
-    Configured PPO credits nominal swept volume plus completed-pass mean
-    removal rate. At fixed depth the volume fraction equals travel progress.
+    Path mode weights instantaneous utility by the active travel fraction.
     """
 
     def __init__(
@@ -301,6 +273,8 @@ class DenseProductivePlateReward:
         eta_scale: float | None = None,
         eta_dot_scale: float | None = None,
         pass_rate_weight: float | None = None,
+        path_reward: bool = False,
+        move_weight: float = 0.0,
     ):
         # Old names -> new face-milling names.
         if ac_min is not None:
@@ -329,6 +303,10 @@ class DenseProductivePlateReward:
         self.action_weight = float(action_weight)
         self.productivity_weight = float(productivity_weight)
         # Missing on old checkpoints: replay their original finishing reward.
+        self.path_reward = path_reward
+        self.move_weight = float(move_weight)
+        if self.move_weight and not path_reward:
+            raise ValueError("move_weight requires path_reward")
         self.pass_rate_weight = None if pass_rate_weight is None else float(pass_rate_weight)
         self.running_reward_scale = float(running_reward_scale)
         if not np.isfinite(self.running_reward_scale) or self.running_reward_scale < 0.0:
@@ -374,6 +352,12 @@ class DenseProductivePlateReward:
         self.last_reward_terms: dict[str, float | str] = {}
         _validate_reward_numbers(self)
 
+        if type(path_reward) is not bool:
+            raise ValueError("path_reward must be boolean")
+        if path_reward and (self.pass_rate_weight not in (0, None) or self.productivity_gate_enabled
+                            or self.alive_bonus or self.running_reward_scale != 1.0
+                            or self.action_weight or self.ap_action_weight or self.negative_ap_weight):
+            raise ValueError("Path reward requires unit scale, no gate, rate bonus, alive or action penalties")
         if self.omega_max <= self.omega_min:
             raise ValueError("omega_max must be greater than omega_min.")
         if self.ap_max <= self.ap_min:
@@ -480,6 +464,7 @@ class DenseProductivePlateReward:
             w_clip=self.w_clip,
             wdot_clip=self.wdot_clip,
             require_physical_info=self.require_physical_info,
+            instantaneous=self.path_reward,
         )
         if not np.isfinite(w_cost) or not np.isfinite(wdot_cost):
             raise FloatingPointError("Nonfinite vibration cost")
@@ -494,9 +479,21 @@ class DenseProductivePlateReward:
         # depth out and credits throughput via the physical speed ratio.
         step_progress = info.get("pass_step_progress")
         physical_speed_ratio = omega / self.omega_max
-        if self.pass_rate_weight is not None and step_progress is None:
+        if (self.path_reward or self.pass_rate_weight is not None) and step_progress is None:
             raise ValueError("Pass-rate reward requires plant progress diagnostics")
-        if step_progress is None:
+        if step_progress is not None and not 0.0 <= float(step_progress) <= 1.0 + 1e-8:
+            raise FloatingPointError("Invalid normalized step progress")
+        scale = self.running_reward_scale
+        if self.path_reward:
+            # Progress is already clipped by PlatePlant to the active pass.
+            scale = float(step_progress)
+            omega_score = physical_speed_ratio
+            if not 0 < omega_score <= 1 + 1e-8 or not 0 <= ap <= self.ap_max + 1e-8:
+                raise FloatingPointError("Applied speed or depth outside path reward domain")
+            if has_ae_action or not np.isclose(ae, self.ae_default) or ae <= 0:
+                raise ValueError("Path reward requires fixed positive radial immersion")
+            raw_productivity_score = omega_score * (ap / self.ap_max if self.control_ap else 1.0)
+        elif step_progress is None:
             # Standalone reward users without pass kinematics use normalized MRR.
             ae_ratio = ae / self.ae_default if has_ae_action and self.include_ae_in_productivity else 1.0
             depth_ratio = max(ap, 0.0) / self.ap_max if self.control_ap else 1.0
@@ -510,6 +507,8 @@ class DenseProductivePlateReward:
             raw_productivity_score = float(step_progress)
             if self.pass_rate_weight is None:
                 raw_productivity_score *= physical_speed_ratio
+        if not np.isfinite(raw_productivity_score) or raw_productivity_score < 0:
+            raise FloatingPointError("Invalid nominal step productivity")
         productivity_gate = _productivity_vibration_gate(
             w_rms=w_rms,
             wdot_rms=wdot_rms,
@@ -524,7 +523,7 @@ class DenseProductivePlateReward:
         productivity_term = self.productivity_weight * productivity_score
         # The path contribution is already integrated over a step. Only
         # standalone rate-based rewards and running costs need timestep scaling.
-        productivity_credit = productivity_term * (self.running_reward_scale if step_progress is None else 1.0)
+        productivity_credit = productivity_term * (scale if step_progress is None or self.path_reward else 1.0)
 
         omega_cost = self.omega_cost_weight * (omega_score**2)
         negative_ap = max(-ap, 0.0)
@@ -535,18 +534,27 @@ class DenseProductivePlateReward:
         ap_action_cost = self.ap_action_weight * (ap_u**2)
         action_cost = float(np.sum(u_clipped**2))
 
+        move_cost = 0.0
+        if self.move_weight:
+            previous = info["previous_cut_command"]
+            if previous is not None:
+                dw = (omega - previous[0]) / (self.omega_max - self.omega_min)
+                da = (ap - previous[1]) / (self.ap_max - self.ap_min) if self.control_ap else 0.0
+                move_cost = self.move_weight * (dw**2 + da**2)
+
         running_reward_unscaled = (
             self.alive_bonus
             - w_cost
             - wdot_cost
             - omega_cost
+            - move_cost
             - self.negative_ap_weight * negative_ap_cost
             - ap_action_cost
             - self.action_weight * action_cost
         )
         # Scale only dense running terms. Terminal completion/failure adjustments
         # remain in their configured physical reward units and are not scaled.
-        reward = self.running_reward_scale * running_reward_unscaled + productivity_credit
+        reward = scale * running_reward_unscaled + productivity_credit
 
         _, terminal_terms = _terminal_adjustment(
             terminated=bool(terminated),
@@ -559,7 +567,7 @@ class DenseProductivePlateReward:
         )
         # Credit mean MRR exactly once, and only on a qualified safe pass.
         rate_credit = 0.0
-        if self.pass_rate_weight is not None and terminated and _pass_completed(info):
+        if self.pass_rate_weight and terminated and _pass_completed(info):
             ratio = float(info["pass_mrr_fraction"])
             if not np.isfinite(ratio) or not 0 <= ratio <= 1 + 1e-8:
                 raise FloatingPointError("Invalid normalized completed-pass removal rate")
@@ -584,12 +592,13 @@ class DenseProductivePlateReward:
             "productivity_wdot_gate_m_s": float(self.productivity_wdot_gate),
             "productivity": float(productivity_term),
             "running_reward_unscaled": float(running_reward_unscaled),
-            "running_reward_scale": float(self.running_reward_scale),
-            "running_reward_scaled": float(self.running_reward_scale * running_reward_unscaled + productivity_credit),
+            "running_reward_scale": float(scale),
+            "running_reward_scaled": float(scale * running_reward_unscaled + productivity_credit),
             "productivity_scaled": float(productivity_credit),
-            "vibration_w_cost_scaled": float(self.running_reward_scale * w_cost),
-            "vibration_wdot_cost_scaled": float(self.running_reward_scale * wdot_cost),
-            "omega_cost_scaled": float(self.running_reward_scale * omega_cost),
+            "vibration_w_cost_scaled": float(scale * w_cost),
+            "vibration_wdot_cost_scaled": float(scale * wdot_cost),
+            "move_cost_scaled": float(scale * move_cost),
+            "omega_cost_scaled": float(scale * omega_cost),
             "omega_cost": float(omega_cost),
             "negative_ap_cost": float(self.negative_ap_weight * negative_ap_cost),
             "ap_action_cost": float(ap_action_cost),

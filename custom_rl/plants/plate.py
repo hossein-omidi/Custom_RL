@@ -355,6 +355,8 @@ class PlatePlant(ODEPlant):
         # held at a single constant value ap_fixed.
         self.control_ap = bool(control_ap)
         self.randomize_ap = bool(randomize_ap)
+        if self.randomize_ap and (self.control_ap or not 0 < self.ap_min < self.ap_max):
+            raise ValueError("Randomized axial depth requires finishing and 0 < ap_min < ap_max.")
         self.ap_fixed = float(ap_fixed) if ap_fixed is not None else 0.5 * (self.ap_min + self.ap_max)
         if not self.control_ap and not (
             0.0 < self.ap_fixed and self.ap_min <= self.ap_fixed <= self.ap_max

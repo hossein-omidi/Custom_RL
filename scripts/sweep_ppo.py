@@ -480,8 +480,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Aggregate PPO transitions per training seed; rounded up to a common rollout multiple.")
     parser.add_argument("--output-root", default="runs/ppo_sweep")
     parser.add_argument("--sweep-name", default=None)
-    parser.add_argument("--ap-max", type=float, default=2.0,
-                        help="Finishing-only maximum axial depth in mm (default: 2.0).")
+    parser.add_argument("--ap-max", type=float, default=None,
+                        help="Finishing-only maximum randomized depth [mm]; defaults to finishing.yaml.")
     parser.add_argument("--device", choices=("cpu", "cuda", "auto"), default=None)
     parser.add_argument("--parallel-configs", type=int, default=1,
                         help="Concurrent configurations; sequential execution is recommended for runtime comparisons.")
@@ -498,8 +498,11 @@ def main(argv: list[str] | None = None) -> int:
         len(args.seeds) < 2 or any(seed < 0 for seed in args.seeds) or len(set(args.seeds)) != len(args.seeds)
     ):
         raise SystemExit("Use at least two unique, non-negative training seeds.")
-    if args.mode == "finishing" and (not math.isfinite(args.ap_max) or args.ap_max <= 0):
-        raise SystemExit("--ap-max must be finite and positive for finishing mode.")
+    if args.mode == "finishing":
+        depths = _load_experiment_config(REPO_ROOT / "configs/finishing.yaml")["plant"]
+        args.ap_max = float(depths["ap_max"] if args.ap_max is None else args.ap_max)
+        if not math.isfinite(args.ap_max) or args.ap_max <= float(depths["ap_min"]):
+            raise SystemExit("--ap-max must exceed plant.ap_min in finishing.yaml.")
     if args.parallel_configs < 1 or args.parallel_configs > len(args.configs):
         raise SystemExit("--parallel-configs must be between 1 and the number of selected configurations.")
 

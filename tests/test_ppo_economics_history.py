@@ -56,7 +56,7 @@ def test_reward_units_and_qualified_rate(monkeypatch, mode):
               w_weight=0., wdot_weight=0., productivity_gate_enabled=False)
     env = gym_make_plate(mode, **kw)
     try:
-        env.reset(seed=2)
+        env.reset(seed=2, options={"ap": 1.0} if mode == FINISH else None)
         u = [1., 0.] if mode == ROUGH else [1.]
         _, reward, done, cap, info = env.step(u)
         assert done and not cap and info["pass_completed"]
@@ -67,7 +67,7 @@ def test_reward_units_and_qualified_rate(monkeypatch, mode):
         assert info["nominal_removed_volume_mm3"] == pytest.approx(volume)
         bonus = kw["pass_rate_weight"] * volume / (.001*qmax)
         assert info["reward_terms"]["pass_rate_credit"] == pytest.approx(bonus)
-        expected = 1 + bonus + fraction*kw["productivity_weight"] - .017/4800
+        expected = 1 + bonus + fraction*kw["productivity_weight"] - kw["omega_cost_weight"]
         assert reward == pytest.approx(expected)
         if mode == ROUGH:
             env.reset(seed=2)

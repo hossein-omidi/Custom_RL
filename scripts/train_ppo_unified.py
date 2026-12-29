@@ -84,7 +84,7 @@ from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
 from custom_rl import register_envs
 from custom_rl.envs.registration import (
     DEFAULT_FINISH_AP_MAX_MM,
-    DEFAULT_FINISH_PRODUCTIVITY_WEIGHT,
+    DEFAULT_FINISH_REWARD_KWARGS,
     DEFAULT_PRODUCTIVE_REWARD_KWARGS,
     gym_make_plate,
 )
@@ -482,6 +482,7 @@ class ReliabilityEvalCallback(BaseCallback):
                 "duration_s": duration,
                 "rms_w_m": float(np.sqrt(integrated_ms / duration)),
                 "mrr_mm3_s": float(final_info["nominal_removed_volume_mm3"]) / duration,
+                "episode_ap_mm": float(final_info["ap_mm"]) if self.finishing else None,
                 "pass_completed": bool(completed),
                 "termination_reason": reason,
                 "safety_termination": bool(safety_failure),
@@ -503,7 +504,7 @@ class ReliabilityEvalCallback(BaseCallback):
             "termination_reason", "safety_termination", "truncated", "final_progress",
             "max_displacement_m", "max_displacement_ratio", "productivity_reward_sum",
             "nominal_removed_volume_mm3", "vibration_cost_sum", "omega_cost_sum", "checkpoint_completion_rate",
-            "checkpoint_safety_termination_rate", "duration_s", "rms_w_m", "mrr_mm3_s",
+            "checkpoint_safety_termination_rate", "duration_s", "rms_w_m", "mrr_mm3_s", "episode_ap_mm",
         ]
         write_header = not self.episode_csv.exists()
         with self.episode_csv.open("a", newline="", encoding="utf-8") as stream:
@@ -541,7 +542,7 @@ def _parse_args() -> argparse.Namespace:
         help="Finishing only: upper depth bound [mm]; default is the registered bound.",
     )
     parser.add_argument("--ap-fixed", type=float, default=None,
-                        help="Finishing only: constant axial depth [mm]; default is the midpoint of the bounds.")
+                        help="Finishing only: disable depth randomization and use this fixed depth [mm].")
 
     parser.add_argument("--output-root", default="runs/ppo")
     parser.add_argument(
@@ -636,6 +637,8 @@ def _parse_args() -> argparse.Namespace:
         if not isinstance(supplied, dict):
             raise ValueError("--env-kwargs-json must decode to an object")
         resolved.env_kwargs_json = json.dumps({**base, **supplied}, allow_nan=False)
+        if resolved.env_id == ENV_ID_FINISHING and requested.ap_max is None and "ap_max" in supplied:
+            resolved.ap_max = supplied["ap_max"]
     return resolved
 
 
@@ -763,7 +766,7 @@ def _build_env_kwargs(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError(f"Unknown environment JSON keys: {sorted(set(extra) - allowed)}")
         if args.env_id == ENV_ID_ROUGHING and "ap_fixed" in extra:
             raise ValueError("ap_fixed is finishing only")
-        for key in ("control_ap", "control_ae", "randomize_ap", "require_physical_info",
+        for key in ("path_reward", "control_ap", "control_ae", "randomize_ap", "require_physical_info",
                     "use_process_damping", "include_ae_in_productivity", "productivity_gate_enabled"):
             if key in extra and type(extra[key]) is not bool:
                 raise ValueError(f"{key} must be a boolean")
@@ -788,21 +791,34 @@ def _build_env_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         if float(kwargs.get("ap_action_weight", 0)) != 0:
             raise ValueError("Finishing has no depth action")
         kwargs["ap_max"] = float(args.ap_max)
-        if kwargs.get("control_ap", False) or kwargs.get("randomize_ap", False) or kwargs.get("control_ae", False):
-            raise ValueError("Finishing requires speed-only control at a constant axial depth.")
+        if kwargs.get("control_ap", False) or kwargs.get("control_ae", False):
+            raise ValueError("Finishing requires speed-only control.")
         ap_min = float(kwargs.get("ap_min", 0.0))
-        ap_fixed = args.ap_fixed if args.ap_fixed is not None else kwargs.get("ap_fixed")
-        kwargs["ap_fixed"] = float(ap_fixed) if ap_fixed is not None else (ap_min + args.ap_max) / 2.0
-        if not ap_min <= kwargs["ap_fixed"] <= args.ap_max or kwargs["ap_fixed"] <= 0.0:
-            raise ValueError("Finishing axial depth must be positive and within the configured bounds.")
-        # Keep the finishing production weight unless explicitly configured.
-        if "productivity_weight" not in extra:
-            kwargs["productivity_weight"] = DEFAULT_FINISH_PRODUCTIVITY_WEIGHT
+        if not 0 <= ap_min < args.ap_max:
+            raise ValueError("Invalid finishing axial depth range.")
+        if args.ap_fixed is not None:
+            kwargs["randomize_ap"] = False
+        elif kwargs.get("randomize_ap", False) and kwargs.get("ap_fixed") is not None:
+            raise ValueError("Use randomize_ap or ap_fixed, not both.")
+        kwargs["control_ap"] = False
+        kwargs["randomize_ap"] = bool(kwargs.get("randomize_ap", False))
+        if kwargs["randomize_ap"]:
+            if ap_min <= 0:
+                raise ValueError("Randomized finishing requires strictly positive ap_min.")
+            kwargs.pop("ap_fixed", None)  # no global fixed value in the saved config
+        else:
+            ap_fixed = args.ap_fixed if args.ap_fixed is not None else kwargs.get("ap_fixed")
+            kwargs["ap_fixed"] = float(ap_fixed) if ap_fixed is not None else (ap_min + args.ap_max) / 2.0
+            if not ap_min <= kwargs["ap_fixed"] <= args.ap_max or kwargs["ap_fixed"] <= 0.0:
+                raise ValueError("Finishing axial depth must be positive and within the configured bounds.")
+        for key, value in DEFAULT_FINISH_REWARD_KWARGS.items():
+            if key not in extra:
+                kwargs[key] = value
     elif not kwargs.get("control_ap", True) or kwargs.get("randomize_ap", False) or kwargs.get("control_ae", False):
         raise ValueError("Roughing requires speed and axial-depth control at fixed radial immersion.")
     # Scale running per-step reward so terminal/running trade-off is invariant
     # to changing the physical integration/observation environment timestep.
-    if "running_reward_scale" in kwargs:
+    if "running_reward_scale" in kwargs and not kwargs.get("path_reward", False):
         kwargs["running_reward_scale"] = (float(kwargs["running_reward_scale"])
                                           * (args.dt * args.n_substeps / 1.0e-3))
     return kwargs
@@ -914,7 +930,9 @@ def _plant_snapshot(plant: Any, env: gym.Env) -> dict[str, Any]:
         if hasattr(plant, key):
             values[key] = _jsonable(getattr(plant, key))
     if not plant.control_ap:
-        values["ap_fixed"] = plant.ap_fixed
+        values["randomize_ap"] = bool(plant.randomize_ap)
+        if not plant.randomize_ap:
+            values["ap_fixed"] = plant.ap_fixed
     values["observation_space"] = _space_snapshot(env.observation_space)
     values["action_space"] = _space_snapshot(env.action_space)
     values["max_episode_steps_env"] = int(getattr(env.unwrapped, "max_episode_steps", 0))
@@ -1066,7 +1084,10 @@ def _print_evaluation_commands(
     print("  python scripts/experiment.py plot --run latest")
     print(f'  tensorboard --logdir "{run_dir / "logs"}"')
     if args.env_id == ENV_ID_FINISHING:
-        print(f'Finishing evaluation uses the training depth of {plant_snapshot["ap_fixed"]:g} mm unless --ap is set.')
+        if plant_snapshot["randomize_ap"]:
+            print("Finishing evaluation samples the training depth distribution unless --ap is set.")
+        else:
+            print(f'Finishing evaluation uses the training depth of {plant_snapshot["ap_fixed"]:g} mm unless --ap is set.')
 
 
 def _train_one_seed(
@@ -1410,14 +1431,17 @@ def main() -> int:
     )
     print(f"Safe initial action bias: {safe_bias}")
     if args.env_id == ENV_ID_FINISHING:
-        print(f"Fixed axial depth: {plant_snapshot['ap_fixed']:g} mm")
+        if plant_snapshot["randomize_ap"]:
+            print(f"Episode-constant axial depth: U({plant_snapshot['ap_min']:g}, {plant_snapshot['ap_max']:g}) mm")
+        else:
+            print(f"Fixed axial depth: {plant_snapshot['ap_fixed']:g} mm")
     else:
         print(f"Axial-depth action range: {plant_snapshot['ap_min']:g}-{plant_snapshot['ap_max']:g} mm")
     print(f"PPO gamma={args.gamma:.8f}; GAE lambda={args.gae_lambda:.8f}; log_std_init={args.log_std_init}")
     print("Observation/reward normalization: OFF (raw observations; no VecNormalize)")
     if "running_reward_scale" in env_kwargs:
         print(
-            f"Reward: running terms x {env_kwargs['running_reward_scale']:.6g}; "
+            f"Reward: path weighting={env_kwargs.get('path_reward', False)}, multiplier= {env_kwargs['running_reward_scale']:.6g}; "
             f"omega cost={env_kwargs['omega_cost_weight']}; "
             f"completion bonus={env_kwargs['pass_completion_bonus']} (terminal terms unscaled)"
         )

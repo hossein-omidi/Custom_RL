@@ -9,8 +9,8 @@ reward_id: productive
 # plant:
 #   ap_max: 12.0
 reward:
-  productivity_weight: 2.5
-  pass_rate_weight: 2.5
+  productivity_weight: 1.0
+  pass_rate_weight: 0.0
 train:
   log_std_init: -2.2  # reduce depth clipping during initial exploration
 # noise:

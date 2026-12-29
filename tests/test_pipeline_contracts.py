@@ -178,6 +178,21 @@ class PipelineContracts(unittest.TestCase):
         self.assertAlmostEqual(means[0],2.)
         self.assertTrue(np.isnan(sd[1]))
 
+    def test_randomized_finishing_depth_is_paired_by_scenario(self):
+        env = types.SimpleNamespace(unwrapped=types.SimpleNamespace(plant=types.SimpleNamespace(
+            ap_min=1., ap_max=3., ap_fixed=2., randomize_ap=True)))
+        args = types.SimpleNamespace(env_id="CustomODEPlateFinish-v0", ap=None, evaluation_seed=101)
+        self.assertIsNone(self.ev._evaluation_ap(env, args))
+        depths = [self.ev._evaluation_ap(env, args, episode=i) for i in range(10)]
+        self.assertTrue(all(1 <= d <= 3 for d in depths))
+        self.assertGreater(len(set(depths)), 1)
+        self.assertEqual(depths[:3], [self.ev._evaluation_ap(env, args, episode=i) for i in range(3)])
+        args.ap = 1.5
+        self.assertEqual(self.ev._evaluation_ap(env, args, 4), 1.5)
+        args.ap = None
+        env.unwrapped.plant.randomize_ap = False
+        self.assertEqual(self.ev._evaluation_ap(env, args, 4), 2.)
+
     def test_mc_physical_scenario_refusal(self):
         good=[{'y_line_m':.1,'ap_mm':2.},{'y_line_m':.1,'ap_mm':2.}]
         okay,_=self.pl._same_mc_scenario(good,{},'CustomODEPlateFinish-v0')
@@ -245,6 +260,61 @@ class PipelineContracts(unittest.TestCase):
                             'peak_force_N','duration_s','spindle_speed_total_variation_rpm']:
                     self.assertAlmostEqual(a['summary'][key],b['summary'][key])
                 self.assertLess(b['recorded_length'],a['recorded_length'])
+
+    def test_finishing_held_out_replay_and_csv_depth(self):
+        class FinishingModel(FakeModel):
+            action_space = FakeSpace([-1.], [1.])
+            def predict(self, obs, deterministic=True):
+                return np.array([0.]), None
+
+        class FinishingEnv(FakeEnv):
+            action_space = FinishingModel.action_space
+            def __init__(self, **kw):
+                super().__init__(**kw)
+                self.plant.ap_min, self.plant.ap_max = kw["ap_min"], kw["ap_max"]
+                self.plant.randomize_ap = kw["randomize_ap"]
+                self.plant.ap_fixed = 2.
+            def reset(self, seed=None, options=None):
+                obs, info = super().reset(seed=seed, options=options)
+                self.depth = options["ap"]
+                info["ap_fixed_mm"] = self.depth
+                return obs, info
+            def step(self, action):
+                obs, reward, end, cap, info = super().step(action)
+                info["ap_mm"] = self.depth
+                return obs, reward, end, cap, info
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            models = root / "models"; models.mkdir()
+            for seed in (0, 1):
+                (models / f"final_{seed}.zip").write_bytes(b"mock")
+                log = root / "logs" / f"seed_{seed}"; log.mkdir(parents=True)
+                config = {"environment": {"env_id": "CustomODEPlateFinish-v0", "reward_id": "dense",
+                    "dt_s": .0001, "n_substeps": 10, "max_episode_steps": 6,
+                    "randomize_y0": True, "dynamics_uncertainty_std": 0.,
+                    "kwargs": {"ap_min": 1., "ap_max": 3., "randomize_ap": True,
+                               "max_episode_steps": 6, "pass_rate_weight": .2}}}
+                (log / "training_config.json").write_text(json.dumps(config))
+            out = root / "evaluation"
+            argv = ["eval_policy.py", "--model-dir", str(models), "--out-dir", str(out),
+                    "--seeds", "0", "1", "--n-episodes", "3", "--n-mc", "2"]
+            with patch.object(sys, "argv", argv), patch.object(self.ev, "_load_ppo_model",
+                    return_value=FinishingModel()), patch.object(self.ev, "make_registered_plate_env",
+                    side_effect=lambda _env_id, **kwargs: FinishingEnv(**kwargs)):
+                self.assertEqual(self.ev.main(), 0)
+            batches = [json.loads((out / f"trajectories_seed{i}.json").read_text()) for i in (0, 1)]
+            depths = [[ep["ap_mm"] for ep in batch] for batch in batches]
+            self.assertEqual(depths[0], depths[1])
+            self.assertGreater(len(set(depths[0])), 1)
+            for batch in batches:
+                for ep in batch:
+                    self.assertTrue(all(r["ap_mm"] == ep["ap_mm"] for r in ep["runs"]))
+            import csv
+            with (out / "physical_outcomes_scenarios.csv").open() as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual(len(rows), 6)
+            self.assertEqual([float(r["ap_fixed_mm"]) for r in rows[:3]], depths[0])
 
     def test_full_step_metrics_and_output_tables(self):
         with tempfile.TemporaryDirectory() as temp:

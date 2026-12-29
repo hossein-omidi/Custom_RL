@@ -199,14 +199,17 @@ class ODEControlEnv(gym.Env):
         # A fixed number of draws per episode keeps later episodes independent
         # of duration and prevents sensor noise from changing the forcing.
         root = np.random.SeedSequence(self.np_random.integers(2**32, size=4))
-        operating, initial, self._forcing, self._process, self._measurement = (
-            np.random.default_rng(child) for child in root.spawn(5)
+        operating, initial, self._forcing, self._process, self._measurement, depth_rng = (
+            np.random.default_rng(child) for child in root.spawn(6)
         )
         if hasattr(self.plant, "bind_rng"):
             self.plant.bind_rng(self._forcing)
         reset_options = dict(options or {})
         if getattr(self.plant, "randomize_y0", False) and not {"y0", "y_cutter"} & reset_options.keys():
             reset_options["y0"] = operating.uniform(self.plant.y0_min, self.plant.y0_max)
+        if (not getattr(self.plant, "control_ap", True)
+                and getattr(self.plant, "randomize_ap", False) and "ap" not in reset_options):
+            reset_options["ap"] = float(depth_rng.uniform(self.plant.ap_min, self.plant.ap_max))
         if reset_options:
             self._state, info = self.plant.reset(initial, options=reset_options)
         else:
@@ -220,6 +223,7 @@ class ODEControlEnv(gym.Env):
         obs = self._add_obs_noise(obs)
         obs = self._clip_obs(obs)
 
+        self._previous_cut_command = None
         info = dict(info)
         info["x_modal"] = self._state.copy()
         if hasattr(self.plant, "modal_to_physical"):
@@ -319,6 +323,10 @@ class ODEControlEnv(gym.Env):
             info["interval_sensor_mean_square"] = sums[:2] / self._step_dt
             info["interval_cost_mean_square"] = sums[2:] / self._step_dt
             info["max_displacement_m"] = max(peak, float(np.max(np.abs(info["w_sensor"]))))
+
+        if getattr(self.reward_fn, "move_weight", 0):
+            info["previous_cut_command"] = self._previous_cut_command
+            self._previous_cut_command = (float(info["omega_rad_s"]), float(info["ap_mm"]))
 
         reward = self.reward_fn(
             t_prev,

@@ -47,36 +47,33 @@ noise:
   randomize_y0: true
 
 # ---------------------------------------------------------------------------
-# PPO reward. All contributions scaled by 1/200 vs original study units
-# (terminal amounts, production coefficients and running multiplier).
-# Mode files may override productivity_weight etc.
+# PPO reward: path-weighted nominal MRR and sensor costs +
+# sparse qualified completion, and physical failure.
+# Mode files provide the productivity/rate coefficients; legacy shaping is off.
 # ---------------------------------------------------------------------------
 reward:
-  w_weight: 0.15
-  wdot_weight: 0.02
-  w_scale: 1.5e-3
+  path_reward: true
+  move_weight: 0.05
+  w_weight: 0.5
+  wdot_weight: 0.1
+  w_scale: 3.0e-3
   wdot_scale: 1.0
   action_weight: 0.0
-  negative_ap_weight: 2.0
+  negative_ap_weight: 0.0  # applied ap is bounded by the plant
   ap_action_weight: 0.0
-  alive_bonus: -0.012  # -0.0025 reward/s after scaling at 1 ms
+  alive_bonus: 0.0
   require_physical_info: true
   w_clip: null
   wdot_clip: null
   ap_productive_target: 0.5
   include_ae_in_productivity: true
-  omega_cost_weight: 0.005  # dimensionless speed proxy, not electrical energy
+  omega_cost_weight: 0.015  # dimensionless speed proxy, not electrical energy
   termination_penalty: 5.0
-  truncation_penalty: 2.125
+  truncation_penalty: 0.0  # administrative timeout bootstraps
   pass_completion_bonus: 1.0
-  failure_progress_penalty_weight: 1.0
-  productivity_gate_enabled: true
-  productivity_w_gate: 1.5e-3
-  productivity_wdot_gate: 1.0
-  productivity_wdot_gate_weight: 0.05
-  productivity_gate_power: 2.0
-  productivity_gate_min: 0.1
-  running_reward_scale: 0.00020833333333333335   # 1/(24*200)
+  failure_progress_penalty_weight: 0.0  # constant sparse failure penalty
+  productivity_gate_enabled: false  # vibration already enters the running cost and safety
+  running_reward_scale: 1.0  # path reward uses measured travel fraction
 
 # ---------------------------------------------------------------------------
 # PPO / training hyperparameters

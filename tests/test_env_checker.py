@@ -73,8 +73,9 @@ def test_deterministic_reset(registered) -> None:
 ])
 def test_roughing_pass_qualification(registered, depth, limit, reason):
     env = gym_make_plate(ENV_ID, **ENV_KWARGS, reward_id="productive", x_pass_end_tol=0.99999,
-                         w_limit=limit, ap_productive_target=0.5, running_reward_scale=0.1,
-                         initial_eta_std=1e-7, pass_completion_bonus=130, termination_penalty=330)
+                         w_limit=limit, ap_productive_target=0.5, running_reward_scale=1.0,
+                         initial_eta_std=1e-7, pass_completion_bonus=130, termination_penalty=330,
+                         pass_rate_weight=0.0)
     try:
         obs, _ = env.reset(seed=42)
         assert obs[-1] == 0.0
@@ -140,7 +141,7 @@ def test_episode_cap_reaches_reward(registered):
 
 
 def test_interval_reward_clipping_keeps_physical_gate(registered):
-    env = gym_make_plate(ENV_ID, **ENV_KWARGS, w_clip=1e-5, wdot_clip=1e-3)
+    env = gym_make_plate(ENV_ID, **ENV_KWARGS, path_reward=False, w_clip=1e-5, wdot_clip=1e-3)
     try:
         env.reset(seed=42)
         _, _, _, _, info = env.step(np.array([0.0, -0.5]))
@@ -151,7 +152,7 @@ def test_interval_reward_clipping_keeps_physical_gate(registered):
         assert np.all(cost <= raw + 1e-20)
         assert cost[0] <= 1e-10 * (1 + 1e-12)
         assert terms['w_rms_m'] == pytest.approx(np.sqrt(raw[0]))
-        assert terms['vibration_w_cost'] == pytest.approx(0.4 * cost[0] / (1.5e-3)**2)
+        assert terms['vibration_w_cost'] == pytest.approx(0.5 * cost[0] / (3e-3)**2)
     finally:
         env.close()
 
@@ -226,8 +227,8 @@ def test_sensor_noise_does_not_change_open_loop_truth(registered):
 
 
 @pytest.mark.parametrize("env_id,action,production", [
-    (ENV_ID, [1., -5/6], 500/12),
-    ("CustomODEPlateFinish-v0", [1.], 40.),
+    (ENV_ID, [1., -5/6], 1/12),
+    ("CustomODEPlateFinish-v0", [1.], 0.25),
 ])
 def test_ideal_pass_speed_ablation(registered, env_id, action, production):
     for weight in (0., .005, 2.):
@@ -237,9 +238,9 @@ def test_ideal_pass_speed_ablation(registered, env_id, action, production):
             _, _, _, _, info = env.step(np.array(action))
             fn = env.unwrapped.reward_fn
             x = info["x_modal"]
-            info.update(interval_sensor_mean_square=np.zeros(2), interval_cost_mean_square=np.zeros(2))
+            info.update(w_sensor=np.zeros(4), wdot_sensor=np.zeros(4))
             reward = fn(0., x, np.array(action), x, False, False, info)
-            assert reward * 16875 == pytest.approx(production - weight * 16875/24)
+            assert reward * 16875 == pytest.approx(production - weight)
             info["w_sensor"][0] = np.nan
             with pytest.raises(FloatingPointError):
                 fn(0., x, np.array(action), x, False, False, info)

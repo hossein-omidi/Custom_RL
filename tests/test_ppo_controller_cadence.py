@@ -65,7 +65,7 @@ def _install_import_stubs():
     custom_envs.__path__ = []
     registration = types.ModuleType("custom_rl.envs.registration")
     registration.DEFAULT_FINISH_AP_MAX_MM = 2.0
-    registration.DEFAULT_FINISH_PRODUCTIVITY_WEIGHT = 40.0
+    registration.DEFAULT_FINISH_REWARD_KWARGS = {"productivity_weight": 0.25, "omega_cost_weight": 0.05, "w_weight": 1., "wdot_weight": 0.2}
     registration.DEFAULT_PRODUCTIVE_REWARD_KWARGS = {"productivity_weight": 500.0, "running_reward_scale": 1.0 / 24.0}
     registration.gym_make_plate = lambda *args, **kwargs: gym.make(*args, **kwargs)
 
@@ -155,6 +155,34 @@ class ControllerCadenceContracts(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls._patcher.stop()
+
+    def test_finishing_randomized_config_and_fixed_cli_override(self):
+        for extra, randomized, fixed in (([], True, None), (["--ap-fixed", "1.5"], False, 1.5)):
+            with patch.object(sys, "argv", ["trainer", "--env-id", "CustomODEPlateFinish-v0", *extra]):
+                args = self.trainer._parse_args()
+            self.trainer._resolve_mode_defaults(args)
+            kw = self.trainer._build_env_kwargs(args)
+            self.assertEqual((kw["ap_min"], kw["ap_max"]), (1., 3.))
+            self.assertEqual(kw["randomize_ap"], randomized)
+            self.assertEqual(kw.get("ap_fixed"), fixed)
+            self.assertEqual(kw["pass_rate_weight"], 0.)
+            self.assertEqual(kw["w_weight"], 1.)
+            self.assertFalse(kw["productivity_gate_enabled"])
+
+    def test_mode_neutral_sweep_uses_finishing_config(self):
+        import json
+        import experiment
+        args = SimpleNamespace(config=str(ROOT / "configs/ppo_sweep/balanced.yaml"),
+                               env_id="CustomODEPlateFinish-v0", ap_max=3.0,
+                               output_root=str(ROOT / "nonexistent-test-output"), preflight_only=True)
+        with patch.object(experiment, "_run_subprocess") as launch:
+            self.assertEqual(experiment.cmd_train(args), 0)
+        argv = launch.call_args.args[0]
+        kw = json.loads(argv[argv.index("--env-kwargs-json") + 1])
+        self.assertTrue(kw["randomize_ap"])
+        self.assertEqual((kw["ap_min"], kw["ap_max"]), (1., 3.))
+        self.assertEqual(kw["pass_rate_weight"], 0.)
+        self.assertEqual(kw["w_weight"], 1.)
 
     def test_five_ms_action_repeat_keeps_one_ms_physics_steps(self):
         env = _ToyEnv()

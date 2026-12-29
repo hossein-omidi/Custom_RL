@@ -385,14 +385,20 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _evaluation_ap(env: gym.Env, args: argparse.Namespace) -> float | None:
-    """Reuse the training depth unless an explicit sensitivity depth is requested."""
+def _evaluation_ap(env: gym.Env, args: argparse.Namespace, episode: int | None = None) -> float | None:
+    """Fixed override, fixed training depth, or one paired draw per scenario."""
     if args.env_id != ENV_ID_FINISHING:
         return None
     plant = env.unwrapped.plant
     ap_min = float(getattr(plant, "ap_min"))
     ap_max = float(getattr(plant, "ap_max"))
-    ap = float(plant.ap_fixed if args.ap is None else args.ap)
+    if args.ap is None and getattr(plant, "randomize_ap", False):
+        if episode is None:
+            return None  # metadata: no single fixed depth for this run
+        rng = np.random.default_rng([2, episode, args.evaluation_seed])
+        ap = float(rng.uniform(ap_min, ap_max))
+    else:
+        ap = float(plant.ap_fixed if args.ap is None else args.ap)
     if not (0.0 < ap and ap_min <= ap <= ap_max):
         raise ValueError(f"Finishing ap={ap:g} mm must be positive and within [{ap_min:g}, {ap_max:g}] mm.")
     return ap
@@ -865,7 +871,10 @@ def main() -> int:
             raise ValueError(f"Seed {seed} config mode {settings['env_id']} differs from selected mode {args.env_id}.")
 
         env_kwargs = dict(settings["training_env_kwargs"])
-        if "running_reward_scale" in env_kwargs:
+        if training_config is not None and settings["reward"] in {"dense", "productive"}:
+            env_kwargs.setdefault("path_reward", False)
+            env_kwargs.setdefault("pass_rate_weight", None)
+        if "running_reward_scale" in env_kwargs and not env_kwargs.get("path_reward", False):
             train_dt = float(env_kwargs["dt"]) * int(env_kwargs["n_substeps"])
             env_kwargs["running_reward_scale"] *= settings["dt"] * settings["n_substeps"] / train_dt
         env_kwargs.update(plate_env_kwargs(
@@ -878,7 +887,8 @@ def main() -> int:
         ))
         if args.env_id == ENV_ID_FINISHING:
             env_kwargs["ap_max"] = float(settings["ap_max"])
-            env_kwargs["randomize_ap"] = False
+            # Legacy saved configurations without this field trained at fixed depth.
+            env_kwargs.setdefault("randomize_ap", False)
         if args.plant_override:
             overrides = json.loads(args.plant_override)
             allowed = {"initial_eta_std", "initial_etad_std", "process_noise_std", "obs_noise_std"}
@@ -926,7 +936,7 @@ def main() -> int:
             "controller_sample_time_s": (
                 settings["dt"] * settings["n_substeps"] * settings["controller_hold_env_steps"]
             ),
-            "running_reward_scale": float(settings["training_env_kwargs"].get("running_reward_scale", 1.0)),
+            "running_reward_scale": float(env_kwargs.get("running_reward_scale", 1.0)),
             "reward_runtime_omega_cost_weight": float(settings["training_env_kwargs"].get("omega_cost_weight", 3.0)),
             "reward_pass_completion_bonus": float(settings["training_env_kwargs"].get("pass_completion_bonus", 1000.0)),
             "gamma_controller": settings["gamma_controller"],
@@ -960,6 +970,8 @@ def main() -> int:
             ("dynamics_uncertainty_std", training_env.get("dynamics_uncertainty_std"), settings["dynamics_uncertainty_std"]),
             ("randomize_y0", training_env.get("randomize_y0"), settings["randomize_y0"]),
             ("controller_hold_env_steps", training_env.get("controller_hold_env_steps"), settings["controller_hold_env_steps"]),
+            ("move_weight", training_kwargs.get("move_weight"), env_kwargs.get("move_weight")),
+            ("path_reward", training_kwargs.get("path_reward", False), env_kwargs.get("path_reward", False)),
             ("pass_rate_weight", training_kwargs.get("pass_rate_weight"), env_kwargs.get("pass_rate_weight")),
             ("omega_cost_weight", training_kwargs.get("omega_cost_weight"), env_kwargs.get("omega_cost_weight")),
             ("pass_completion_bonus", training_kwargs.get("pass_completion_bonus"), env_kwargs.get("pass_completion_bonus")),
@@ -973,7 +985,10 @@ def main() -> int:
             ("wdot_scale", training_kwargs.get("wdot_scale"), env_kwargs.get("wdot_scale")),
             ("productivity_gate_enabled", training_kwargs.get("productivity_gate_enabled"), env_kwargs.get("productivity_gate_enabled")),
             ("ap_max", training_kwargs.get("ap_max"), env_kwargs.get("ap_max")),
-            ("ap_fixed", training_kwargs.get("ap_fixed"), args.ap if args.ap is not None else env_kwargs.get("ap_fixed")),
+            ("ap_min", training_kwargs.get("ap_min"), env_kwargs.get("ap_min")),
+            ("randomize_ap", training_kwargs.get("randomize_ap"), env_kwargs.get("randomize_ap")),
+            ("ap_fixed", training_kwargs.get("ap_fixed") if not training_kwargs.get("randomize_ap", False) else None,
+             args.ap if args.ap is not None else env_kwargs.get("ap_fixed")),
             ("initial_eta_std", training_kwargs.get("initial_eta_std"), env_kwargs.get("initial_eta_std")),
             ("initial_etad_std", training_kwargs.get("initial_etad_std"), env_kwargs.get("initial_etad_std")),
             ("process_noise_std", training_kwargs.get("process_noise_std"), env_kwargs.get("process_noise_std")),
@@ -990,6 +1005,8 @@ def main() -> int:
             )
             if not equal:
                 config_mismatches.append({"parameter": key, "training": trained_value, "evaluation": eval_value})
+        if args.env_id == ENV_ID_FINISHING and training_kwargs.get("randomize_ap", False) and args.ap is not None:
+            config_mismatches.append({"parameter": "ap_distribution", "training": "uniform", "evaluation": "fixed"})
         metadata["training_evaluation_config_mismatches"] = config_mismatches
         metadata["training_evaluation_config_match"] = not config_mismatches
         if config_mismatches:
@@ -1061,6 +1078,12 @@ def main() -> int:
         metadata["eval_ap_fixed_mm"] = episode_ap
         metadata["evaluation_settings"]["ap_fixed_mm"] = episode_ap
         metadata["eval_ap_max_mm"] = settings["ap_max"]
+        if args.env_id == ENV_ID_FINISHING:
+            metadata["evaluation_settings"]["ap_min_mm"] = float(plant.ap_min)
+            metadata["evaluation_settings"]["randomize_ap"] = bool(plant.randomize_ap and args.ap is None)
+            metadata["evaluation_settings"]["ap_distribution"] = (
+                "uniform" if plant.randomize_ap and args.ap is None else "fixed"
+            )
 
         trajectories: list[dict[str, Any]] = []
 
@@ -1073,7 +1096,8 @@ def main() -> int:
             reset_options: dict[str, Any] | None = (
                 {"y0": episode_y_line} if episode_y_line is not None else None
             )
-            # Every scenario and replica uses the same finishing depth.
+            # Each physical scenario has one depth, shared by all MC replicas and policies.
+            episode_ap = _evaluation_ap(env, args, episode=ep)
             if episode_ap is not None:
                 reset_options = dict(reset_options or {})
                 reset_options["ap"] = float(episode_ap)
@@ -1095,7 +1119,7 @@ def main() -> int:
                 ):
                     raise RuntimeError("Plant did not apply the requested fixed y0 test scenario.")
                 if episode_ap is not None and not np.isclose(
-                    float(reset_info.get("ap_fixed_mm", episode_ap)), episode_ap,
+                    float(reset_info.get("ap_fixed_mm", float("nan"))), episode_ap,
                     rtol=0.0, atol=1e-9,
                 ):
                     raise RuntimeError("Plant did not apply the requested fixed finishing ap.")
@@ -1157,6 +1181,10 @@ def main() -> int:
                     action_times.append(float(sim_time))
 
                     obs, reward, terminated, truncated, info = env.step(action_arr)
+                    if episode_ap is not None and not np.isclose(
+                        float(info.get("ap_mm", float("nan"))), episode_ap, rtol=0.0, atol=1e-9
+                    ):
+                        raise RuntimeError("Finishing depth changed within an episode.")
                     raw = env.raw_obs if settings["history_steps"] > 1 else obs
                     obs_arr = np.asarray(raw, dtype=np.float64).reshape(-1)
                     if not np.all(np.isfinite(obs_arr)):
@@ -1239,7 +1267,7 @@ def main() -> int:
                     "reset_options": reset_options,
                     "reset_info": _to_jsonable(dict(reset_info)),
                     "y_line_m": _safe_float(reset_info.get("y_cutter", episode_y_line)),
-                    "ap_mm": _safe_float(reset_options.get("ap") if reset_options else None),
+                    "ap_mm": _safe_float(reset_info.get("ap_fixed_mm")),
                     "x_start_m": _safe_float(reset_info.get("x_start", np.nan)),
                     "x_end_target_m": _safe_float(reset_info.get("x_end", np.nan)),
                     "path_direction": reset_info.get("path_direction"),
@@ -1447,7 +1475,8 @@ def main() -> int:
             runs = episode["runs"]
             if (len(runs) != args.n_mc or len({r["seed"] for r in runs}) != args.n_mc
                     or {r["mc_index"] for r in runs} != set(range(args.n_mc))
-                    or len({r["y_line_m"] for r in runs}) != 1):
+                    or len({r["y_line_m"] for r in runs}) != 1
+                    or len({r.get("ap_mm") for r in runs}) != 1):
                 raise ValueError("Invalid replica identities or varying milling line")
             for run in runs:
                 summ = run["summary"]
@@ -1479,7 +1508,8 @@ def main() -> int:
                     "truncated": run["truncated"],
                     "termination_reason": run["termination_reason"],
                 })
-            row = {"training_seed": seed, "scenario_index": episode["episode"], "n_mc": len(summaries)}
+            row = {"training_seed": seed, "scenario_index": episode["episode"], "n_mc": len(summaries),
+                   "y_line_m": runs[0]["y_line_m"], "ap_fixed_mm": runs[0].get("ap_mm")}
             for name in ("return", "duration_s", "nominal_removed_volume_mm3",
                          "mean_nominal_mrr_mm3_s", "qualified_mrr_mm3_s", "rms_w_m", "max_abs_w_m",
                          "rms_force_N", "peak_force_N", "spindle_speed_total_variation_rpm",

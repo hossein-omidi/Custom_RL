@@ -26,25 +26,24 @@ decisions as well as sensor RMSE on the shared interval.
 
 ## Reward and modes
 
-For constant radial immersion, nominal volume increment equals immersion times
-depth times in-pass travel in mm. Roughing divides by the reference volume at
-12 mm, finishing by the volume at its actual fixed depth. A vibration gate
-multiplies each fraction. The continuous costs use sensor mean squares
-integrated at accepted RK nodes and a quadratic normalized speed proxy.
-A negative alive term charges elapsed time. A qualified completion adds one
-plus pass_rate_weight times total nominal volume divided by total elapsed time
-and reference MRR at maximum speed and reference depth. The two productivity
-coefficients are 2.5 each in roughing and 0.2 each in finishing. With the
-default 900 mm pass, a safe 1 mm constant cut at 4000 rpm without vibration
-would earn about 1.357 and 1.340 respectively before discounting.
+For fixed radial width and feed per tooth, use applied speed s = omega/omega_max,
+and d = ap/ap_max in roughing or 1 in finishing (episode-specific normalization).
+The reward is dp*(A*s*d - B*W2 - C*V2 - D*s*s - move_weight*M) + terminal.
+W2 and V2 are sensor means of squared endpoint displacement and velocity
+normalized before squaring by 3 mm and 1 m/s respectively. Interval peaks
+still govern safety. M sums squared applied changes divided by squared actuator
+ranges over controllable axes only. First move is free. Set move_weight to
+zero for ablation (default 0.05). Keep decision cadence fixed across comparisons.
+A,B,C,D are 1,.5,.1,.015 for roughing and .25,1,.2,.05 for finishing.
+These are analytical starting points. Check independent seeds and actuator traces.
 
-The roughing quota is a 0.5 mm equivalent mean depth. Zero cutting over the
-pass fails. A local minimum depth requires an explicit positive plant.ap_min.
-Finishing controls only speed at a fixed 1 mm. The 3 mm displacement threshold
-applies to both configured sensors at accepted nodes. No inter-sample or
-whole-plate bound is implied. Treat the outputs as nominal swept volume, not
-a reconstruction of actual chip volume. Check the assumed spindle and depth
-command bandwidth before making any claim about machining hardware.
+dp is the active travel increment divided by planned cut length, excluding
+approach and overshoot. This estimates a distance average before discounting.
+Report nominal volume / elapsed time independently for actual pass throughput.
+Success earns +1 (roughing requires 0.5 mm equivalent swept depth), physical
+failure or unproductive completion earns -5, administrative cutoff adds zero.
+Finishing samples 1–3 mm once per training episode unless pinned.
+Use a fresh run for this objective.
 
 ## Full horizon and encoder comparison
 
