@@ -7,17 +7,27 @@ from scipy.linalg import eigh, lstsq
 from scipy.special import eval_jacobi
 
 
+@lru_cache(maxsize=16)
+def _degrees_and_norm(n, p):
+    i = np.arange(n)
+    scale = np.sqrt(2 * i + 2 * p + 1)
+    i.setflags(write=False)
+    scale.setflags(write=False)
+    return i, scale
+
+
 def basis(x, n, p, d=0):
     """x^p times shifted Jacobi polynomials, orthonormal on [0,1]."""
     x = np.asarray(x)[..., None]
-    i = np.arange(n)
+    i, scale = _degrees_and_norm(n, p)
 
     def J(k):
         return eval_jacobi(np.maximum(i - k, 0), k, 2 * p + k, 2 * x - 1) * (i >= k)
 
     a = i + 2 * p + 1
     if d == 0:
-        v = x**p * J(0)
+        # For k=0, max(i-k, 0) is i and the degree mask is all ones.
+        v = x**p * eval_jacobi(i, 0, 2 * p, 2 * x - 1)
     elif d == 1:
         v = x**p * a * J(1) + (p * x ** (p - 1) * J(0) if p else 0)
     else:
@@ -26,12 +36,22 @@ def basis(x, n, p, d=0):
             + (2 * p * x ** (p - 1) * a * J(1) if p else 0)
             + (p * (p - 1) * x ** (p - 2) * J(0) if p >= 2 else 0)
         )
-    return v * np.sqrt(2 * i + 2 * p + 1)
+    return v * scale
+
+
+@lru_cache(maxsize=32, typed=True)
+def _transverse_basis(y_over_B, n):
+    # Only the transverse basis is constant along a straight pass.
+    values = basis(y_over_B, n, 0)
+    values.setflags(write=False)
+    return values
 
 
 def shapes(V, L, B, x, y):
     n = V.shape[0]
-    return np.einsum("...i,ijk,...j->...k", basis(x / L, n, 2), V, basis(y / B, n, 0))
+    yb = y / B
+    by = _transverse_basis(yb, n) if type(yb) in (float, np.float64) else basis(yb, n, 0)
+    return np.einsum("...i,ijk,...j->...k", basis(x / L, n, 2), V, by)
 
 
 def component(fun, k, x, y):

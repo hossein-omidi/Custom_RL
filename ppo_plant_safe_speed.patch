@@ -1,0 +1,190 @@
+diff --git a/custom_rl/plants/f_nonlinear2_face_milling.py b/custom_rl/plants/f_nonlinear2_face_milling.py
+index 412f956..8f0b89d 100644
+--- a/custom_rl/plants/f_nonlinear2_face_milling.py
++++ b/custom_rl/plants/f_nonlinear2_face_milling.py
+@@ -5,6 +5,8 @@ along the engaged depth. No stock evolution or axial tool repositioning.
+ """
+ 
+ import bisect
++from functools import lru_cache
++from math import isfinite
+ from dataclasses import dataclass
+ from typing import Optional, Tuple
+ from operator import itemgetter
+@@ -446,7 +448,7 @@ class FaceMilling:
+         ap_mm = float(u[1])
+         ae_mm = float(u[2]) if u.size >= 3 else float(self.ae_default_mm)
+ 
+-        if not np.isfinite([omega_in, ap_mm, ae_mm]).all() or omega_in <= 0 or min(ap_mm, ae_mm) < 0:
++        if not all(map(isfinite, (omega_in, ap_mm, ae_mm))) or omega_in <= 0 or min(ap_mm, ae_mm) < 0:
+             raise ValueError("Invalid cutting command")
+         if self.ACTION_OMEGA_UNIT.lower() in {"rpm", "rev/min", "r/min"}:
+             omega = 2.0 * np.pi * omega_in / 60.0
+@@ -527,16 +529,23 @@ class FaceMilling:
+         """
+         feed_dist, _ = self.feed_phase_at_time(t, omega_rad_s)
+         xc = float(self.L1) - (float(feed_dist) + float(self.x0_cutter))
+-        xc = float(np.clip(xc, 0.0, float(self.L1)))
++        xc = min(max(xc, 0.0), float(self.L1))
+         yc = float(self.y_cutter)
+         return xc, yc
+ 
+     def entry_exit_angles(self, ae_mm: float) -> Tuple[float, float]:
+         """Return face-milling entry and exit angles [rad]."""
+-        immersion = float(ae_mm) / max(float(self.D_mm), 1e-12)
+-        immersion = float(np.clip(immersion, self.MIN_IMMERSION, 1.0))
++        return self._immersion_angles(
++            float(ae_mm), float(self.D_mm), self.MIN_IMMERSION, str(self.milling_mode).lower()
++        )
++
++    @staticmethod
++    @lru_cache(maxsize=16)
++    def _immersion_angles(ae_mm, diameter, minimum, mode):
++        # Cache geometry only. Tooth engagement still uses the current RK stage.
++        immersion = ae_mm / max(diameter, 1e-12)
++        immersion = float(np.clip(immersion, minimum, 1.0))
+ 
+-        mode = str(self.milling_mode).lower()
+         if mode in {"down", "climb", "climb_milling"}:
+             theta_s = np.arccos(np.clip(2.0 * immersion - 1.0, -1.0, 1.0))
+             theta_e = np.pi
+@@ -787,20 +796,20 @@ class FaceMilling:
+         F_cut = np.sum(global_forces, axis=0)
+         if not np.isfinite(F_cut).all():
+             raise FloatingPointError("Nonfinite F_cut")
+-        if np.max(np.abs(F_cut)) > self.MAX_FORCE:
++        if np.abs(F_cut).max() > self.MAX_FORCE:
+             raise FloatingPointError("Numerical limit exceeded: F_cut")
+ 
+         B_pd = self.process_damping_matrix(theta_values, engagement, omega_rad_s, ap_mm)
+         F_pd = B_pd @ rel_vel_now
+         if not np.isfinite(F_pd).all():
+             raise FloatingPointError("Nonfinite F_pd")
+-        if np.max(np.abs(F_pd)) > self.MAX_FORCE:
++        if np.abs(F_pd).max() > self.MAX_FORCE:
+             raise FloatingPointError("Numerical limit exceeded: F_pd")
+ 
+         F_total = F_cut + F_pd
+         if not np.isfinite(F_total).all():
+             raise FloatingPointError("Nonfinite F_total")
+-        if np.max(np.abs(F_total)) > self.MAX_FORCE:
++        if np.abs(F_total).max() > self.MAX_FORCE:
+             raise FloatingPointError("Numerical limit exceeded: F_total")
+ 
+         F_modal = (
+@@ -930,7 +939,7 @@ class FaceMilling:
+         ddeta = -zeta_omega * etad - omega2 * eta - restoring(self.membrane_H, eta) / self.M_modal + Fk
+         if not np.isfinite(ddeta).all():
+             raise FloatingPointError("Nonfinite ddeta")
+-        if np.max(np.abs(ddeta)) > self.MAX_ACCEL:
++        if np.abs(ddeta).max() > self.MAX_ACCEL:
+             raise FloatingPointError("Numerical limit exceeded: ddeta")
+ 
+         dx = np.zeros(2 * int(self.K), dtype=np.float64)
+diff --git a/custom_rl/plants/ritz_plate.py b/custom_rl/plants/ritz_plate.py
+index 391983d..7cb9784 100644
+--- a/custom_rl/plants/ritz_plate.py
++++ b/custom_rl/plants/ritz_plate.py
+@@ -7,17 +7,27 @@ from scipy.linalg import eigh, lstsq
+ from scipy.special import eval_jacobi
+ 
+ 
++@lru_cache(maxsize=16)
++def _degrees_and_norm(n, p):
++    i = np.arange(n)
++    scale = np.sqrt(2 * i + 2 * p + 1)
++    i.setflags(write=False)
++    scale.setflags(write=False)
++    return i, scale
++
++
+ def basis(x, n, p, d=0):
+     """x^p times shifted Jacobi polynomials, orthonormal on [0,1]."""
+     x = np.asarray(x)[..., None]
+-    i = np.arange(n)
++    i, scale = _degrees_and_norm(n, p)
+ 
+     def J(k):
+         return eval_jacobi(np.maximum(i - k, 0), k, 2 * p + k, 2 * x - 1) * (i >= k)
+ 
+     a = i + 2 * p + 1
+     if d == 0:
+-        v = x**p * J(0)
++        # For k=0, max(i-k, 0) is i and the degree mask is all ones.
++        v = x**p * eval_jacobi(i, 0, 2 * p, 2 * x - 1)
+     elif d == 1:
+         v = x**p * a * J(1) + (p * x ** (p - 1) * J(0) if p else 0)
+     else:
+@@ -26,12 +36,22 @@ def basis(x, n, p, d=0):
+             + (2 * p * x ** (p - 1) * a * J(1) if p else 0)
+             + (p * (p - 1) * x ** (p - 2) * J(0) if p >= 2 else 0)
+         )
+-    return v * np.sqrt(2 * i + 2 * p + 1)
++    return v * scale
++
++
++@lru_cache(maxsize=32, typed=True)
++def _transverse_basis(y_over_B, n):
++    # Only the transverse basis is constant along a straight pass.
++    values = basis(y_over_B, n, 0)
++    values.setflags(write=False)
++    return values
+ 
+ 
+ def shapes(V, L, B, x, y):
+     n = V.shape[0]
+-    return np.einsum("...i,ijk,...j->...k", basis(x / L, n, 2), V, basis(y / B, n, 0))
++    yb = y / B
++    by = _transverse_basis(yb, n) if type(yb) in (float, np.float64) else basis(yb, n, 0)
++    return np.einsum("...i,ijk,...j->...k", basis(x / L, n, 2), V, by)
+ 
+ 
+ def component(fun, k, x, y):
+diff --git a/tests/test_plate_cached_geometry.py b/tests/test_plate_cached_geometry.py
+new file mode 100644
+index 0000000..51b1c29
+--- /dev/null
++++ b/tests/test_plate_cached_geometry.py
+@@ -0,0 +1,42 @@
++"""Regression checks for reuse of geometry across passes and environments."""
++import numpy as np
++from scipy.special import eval_jacobi
++
++from custom_rl.plants.f_nonlinear2_face_milling import FaceMilling
++from custom_rl.plants.ritz_plate import shapes
++
++
++def test_shapes_match_uncached_basis():
++    rng = np.random.default_rng(7)
++    for n in (6, 14, 6):
++        V = rng.normal(size=(n, n, 3))
++        i = np.arange(n)
++
++        def reference(t, p):
++            t = np.asarray(t)[..., None]
++            return t**p * eval_jacobi(i, 0, 2 * p, 2 * t - 1) * np.sqrt(2 * i + 2 * p + 1)
++
++        for B in (1.0, 1.2):
++            for y in (0.2, np.float64(0.2), 0.95, np.linspace(0, B, 41), 0.2):
++                x = np.linspace(0, 1, 41)
++                expected = np.einsum("...i,ijk,...j->...k", reference(x, 2), V, reference(y / B, 0))
++                np.testing.assert_array_equal(shapes(V, 1.0, B, x, y), expected)
++
++
++def test_immersion_changes_and_invalid_inputs():
++    f = FaceMilling(40, 420, 4)
++    for f.D_mm in (63.0, 80.0, 63.0):
++        for f.milling_mode in ("up", "down", "up"):
++            for ae in (0.0, 28.0, f.D_mm, 28.0):
++                r = ae / f.D_mm
++                expected = (0., np.arccos(1 - 2*r)) if f.milling_mode == "up" else (np.arccos(2*r - 1), np.pi)
++                np.testing.assert_array_equal(f.entry_exit_angles(ae), expected)
++    f.milling_mode = "invalid"
++    with np.testing.assert_raises(ValueError):
++        f.entry_exit_angles(28.)
++    for value in (np.nan, np.inf, -np.inf):
++        for index in range(3):
++            u = np.array([220., 2., 28.])
++            u[index] = value
++            with np.testing.assert_raises(ValueError):
++                f._safe_action(u)

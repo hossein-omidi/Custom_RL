@@ -5,6 +5,8 @@ along the engaged depth. No stock evolution or axial tool repositioning.
 """
 
 import bisect
+from functools import lru_cache
+from math import isfinite
 from dataclasses import dataclass
 from typing import Optional, Tuple
 from operator import itemgetter
@@ -446,7 +448,7 @@ class FaceMilling:
         ap_mm = float(u[1])
         ae_mm = float(u[2]) if u.size >= 3 else float(self.ae_default_mm)
 
-        if not np.isfinite([omega_in, ap_mm, ae_mm]).all() or omega_in <= 0 or min(ap_mm, ae_mm) < 0:
+        if not all(map(isfinite, (omega_in, ap_mm, ae_mm))) or omega_in <= 0 or min(ap_mm, ae_mm) < 0:
             raise ValueError("Invalid cutting command")
         if self.ACTION_OMEGA_UNIT.lower() in {"rpm", "rev/min", "r/min"}:
             omega = 2.0 * np.pi * omega_in / 60.0
@@ -527,16 +529,23 @@ class FaceMilling:
         """
         feed_dist, _ = self.feed_phase_at_time(t, omega_rad_s)
         xc = float(self.L1) - (float(feed_dist) + float(self.x0_cutter))
-        xc = float(np.clip(xc, 0.0, float(self.L1)))
+        xc = min(max(xc, 0.0), float(self.L1))
         yc = float(self.y_cutter)
         return xc, yc
 
     def entry_exit_angles(self, ae_mm: float) -> Tuple[float, float]:
         """Return face-milling entry and exit angles [rad]."""
-        immersion = float(ae_mm) / max(float(self.D_mm), 1e-12)
-        immersion = float(np.clip(immersion, self.MIN_IMMERSION, 1.0))
+        return self._immersion_angles(
+            float(ae_mm), float(self.D_mm), self.MIN_IMMERSION, str(self.milling_mode).lower()
+        )
 
-        mode = str(self.milling_mode).lower()
+    @staticmethod
+    @lru_cache(maxsize=16)
+    def _immersion_angles(ae_mm, diameter, minimum, mode):
+        # Cache geometry only. Tooth engagement still uses the current RK stage.
+        immersion = ae_mm / max(diameter, 1e-12)
+        immersion = float(np.clip(immersion, minimum, 1.0))
+
         if mode in {"down", "climb", "climb_milling"}:
             theta_s = np.arccos(np.clip(2.0 * immersion - 1.0, -1.0, 1.0))
             theta_e = np.pi
@@ -787,20 +796,20 @@ class FaceMilling:
         F_cut = np.sum(global_forces, axis=0)
         if not np.isfinite(F_cut).all():
             raise FloatingPointError("Nonfinite F_cut")
-        if np.max(np.abs(F_cut)) > self.MAX_FORCE:
+        if np.abs(F_cut).max() > self.MAX_FORCE:
             raise FloatingPointError("Numerical limit exceeded: F_cut")
 
         B_pd = self.process_damping_matrix(theta_values, engagement, omega_rad_s, ap_mm)
         F_pd = B_pd @ rel_vel_now
         if not np.isfinite(F_pd).all():
             raise FloatingPointError("Nonfinite F_pd")
-        if np.max(np.abs(F_pd)) > self.MAX_FORCE:
+        if np.abs(F_pd).max() > self.MAX_FORCE:
             raise FloatingPointError("Numerical limit exceeded: F_pd")
 
         F_total = F_cut + F_pd
         if not np.isfinite(F_total).all():
             raise FloatingPointError("Nonfinite F_total")
-        if np.max(np.abs(F_total)) > self.MAX_FORCE:
+        if np.abs(F_total).max() > self.MAX_FORCE:
             raise FloatingPointError("Numerical limit exceeded: F_total")
 
         F_modal = (
@@ -930,7 +939,7 @@ class FaceMilling:
         ddeta = -zeta_omega * etad - omega2 * eta - restoring(self.membrane_H, eta) / self.M_modal + Fk
         if not np.isfinite(ddeta).all():
             raise FloatingPointError("Nonfinite ddeta")
-        if np.max(np.abs(ddeta)) > self.MAX_ACCEL:
+        if np.abs(ddeta).max() > self.MAX_ACCEL:
             raise FloatingPointError("Numerical limit exceeded: ddeta")
 
         dx = np.zeros(2 * int(self.K), dtype=np.float64)
